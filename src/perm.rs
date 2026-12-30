@@ -166,6 +166,7 @@ pub fn load(wv: &ICoreWebView2) -> Res {
         found.sort_by(|a, b| (&a.site, a.kind).cmp(&(&b.site, b.kind)));
         app(|a| a.grants = found);
         refresh_settings(None);
+        pop::refresh_site();
         Ok(())
     }));
     unsafe { profile(wv)?.cast::<ICoreWebView2Profile4>()?.GetNonDefaultPermissionSettings(&done) }
@@ -182,6 +183,66 @@ pub fn change(wv: &ICoreWebView2, site: &str, key: &str, state: &str) -> Res {
     let me = wv.clone();
     let done = SetPermissionStateCompletedHandler::create(Box::new(move |_| load(&me)));
     unsafe { profile(wv)?.cast::<ICoreWebView2Profile4>()?.SetPermissionState(kind, &HSTRING::from(site), state, &done) }
+}
+
+/// Change an answer from the address bar. A question about the same thing is answered with it.
+pub fn switch(id: usize, site: &str, kind: usize, allow: bool) -> Res {
+    let Some((_, wv)) = view(id) else { return Ok(()) };
+    let asked = tab(id, |t| {
+        let (done, rest) = std::mem::take(&mut t.asks).into_iter().partition(|k: &Ask| k.site == site && k.kind == kind);
+        t.asks = rest;
+        let done: Vec<Ask> = done;
+        done
+    });
+    if let Some(asked) = asked.filter(|a| !a.is_empty()) {
+        finish(asked, if allow { Answer::Allow } else { Answer::Block });
+        relayout();
+    }
+    change(&wv, site, KINDS[kind].0, if allow { "allow" } else { "block" })
+}
+
+/// Forget every answer given to `site`, so that it has to ask again.
+pub fn reset(id: usize, site: &str) -> Res {
+    let Some((_, wv)) = view(id) else { return Ok(()) };
+    let kinds: Vec<usize> = app(|a| a.grants.iter().filter(|g| g.site == site).map(|g| g.kind).collect());
+    kinds.into_iter().try_for_each(|k| change(&wv, site, KINDS[k].0, "ask"))
+}
+
+/// Whether a page on `host` gets a cookie of `domain`. Without a leading dot it is for that host alone.
+fn sent_to(domain: &str, host: &str) -> bool {
+    match domain.strip_prefix('.') {
+        Some(d) => host == d || host.strip_suffix(d).is_some_and(|h| h.ends_with('.')),
+        None => host == domain,
+    }
+}
+
+/// Count the cookies `site` can read for its popup, or delete them.
+pub fn jar(id: usize, site: &str, wipe: bool) -> Res {
+    let Some((_, wv)) = view(id) else { return Ok(()) };
+    let site = site.to_string();
+    unsafe {
+        let jar = profile(&wv)?.cast::<ICoreWebView2Profile5>()?.CookieManager()?;
+        let me = jar.clone();
+        let done = GetCookiesCompletedHandler::create(Box::new(move |err, list| {
+            let (Ok(()), Some(list)) = (err, list) else { return Ok(()) };
+            let (mut n, mut left) = (0, 0);
+            list.Count(&mut n)?;
+            for i in 0..n {
+                let c = list.GetValueAtIndex(i)?;
+                if !sent_to(&read_str(|p| c.Domain(p)), full_host(&site)) {
+                    continue;
+                }
+                if wipe {
+                    me.DeleteCookie(&c)?;
+                } else {
+                    left += 1;
+                }
+            }
+            pop::set_jar(&site, left);
+            Ok(())
+        }));
+        jar.GetCookies(w!(""), &done)
+    }
 }
 
 /// Send the settings tab `id` how many cookies each site has, after deleting those of `forget`.
@@ -213,6 +274,12 @@ pub fn cookies(id: usize, wv: &ICoreWebView2, forget: Option<String>) -> Res {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cookies_of_a_page() {
+        assert!(sent_to("mail.example.com", "mail.example.com") && sent_to(".example.com", "mail.example.com") && sent_to(".example.com", "example.com"));
+        assert!(!sent_to("example.com", "mail.example.com") && !sent_to(".example.com", "badexample.com") && !sent_to(".mail.example.com", "example.com"));
+    }
 
     #[test]
     fn only_allowed_calls_and_notifications_keep_a_tab_awake() {

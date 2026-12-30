@@ -25,7 +25,7 @@ Lệnh này tăng số phiên bản, commit mọi thay đổi, gắn tag và pus
 
 - `src/main.rs`: cửa sổ, tab, phím tắt, ngủ/đóng tab nền, canh tiến trình GPU
 - `src/glass.rs`: nền cực quang, lớp kính, hai giọt "Cậu & Tớ"
-- `src/pop.rs`: menu kiểu kính, danh sách dấu trang, gợi ý tài khoản dưới ô đăng nhập
+- `src/pop.rs`: menu kiểu kính, nút bật tắt quyền và cookie ở thanh địa chỉ, danh sách dấu trang, gợi ý tài khoản dưới ô đăng nhập
 - `src/shield.rs`: chặn quảng cáo
 - `src/page.js`: script chạy trong trang: ẩn quảng cáo, nhận ra ô đăng nhập
 - `src/perm.rs`: quyền của trang web (camera, micro, thông báo, vị trí, bộ nhớ tạm) và cookie

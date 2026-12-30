@@ -1,4 +1,4 @@
-//! The frosted popup: main menu, bookmarks, and the saved accounts under a login field.
+//! The frosted popup: main menu, bookmarks, the switches of a site, and the saved accounts under a login field.
 //!
 //! Menus take the keyboard and close as soon as something else is activated. The account list
 //! must not take it, because the user is still in the page: arrow keys reach it through
@@ -12,6 +12,8 @@ pub enum Kind {
     Logins,
     /// What a page wants to use.
     Ask,
+    /// Switches for the site in the address bar.
+    Site,
 }
 
 impl Kind {
@@ -25,6 +27,11 @@ impl Kind {
 const P_MARKS: usize = 900;
 const P_MENU: usize = 901;
 const P_MANAGE: usize = 902;
+const P_RESET: usize = 903;
+const P_JAR: usize = 904;
+const P_THIRD: usize = 905;
+/// Plus the place in [`perm::KINDS`].
+const P_KIND: usize = 910;
 
 #[derive(Default)]
 pub struct Item {
@@ -34,6 +41,8 @@ pub struct Item {
     note: String,
     cmd: usize,
     checked: bool,
+    /// Drawn as a switch at the right end.
+    switch: Option<bool>,
     /// Only there to be read.
     label: bool,
     gap: bool,
@@ -52,6 +61,10 @@ pub struct Pop {
     frost: Option<glass::Dib>,
     born: Instant,
     mouse: (i32, i32),
+    /// For [`Kind::Site`]: whose switches, its cookies once counted, and whether deleting them was clicked once.
+    site: String,
+    jar: Option<usize>,
+    sure: bool,
 }
 
 fn item(glyph: &'static str, text: impl Into<String>, note: &str, cmd: usize) -> Item {
@@ -130,7 +143,7 @@ impl App {
                 let _ = GetTextExtentPoint32W(dc, &v, &mut size);
                 size.cx
             };
-            let w = items.iter().map(|i| measure(&i.text) + if i.note.is_empty() { 0 } else { measure(&i.note) + self.px(28) }).max().unwrap_or(0);
+            let w = items.iter().map(|i| measure(&i.text) + if i.note.is_empty() { 0 } else { measure(&i.note) + self.px(28) } + if i.switch.is_some() { self.px(44) } else { 0 }).max().unwrap_or(0);
             SelectObject(dc, old);
             ReleaseDC(Some(self.hwnd), dc);
             (w + self.px(66)).clamp(self.px(220), self.px(440))
@@ -180,7 +193,14 @@ impl App {
                 }
                 let (glyph, tint) = if it.checked { ("\u{E73E}", ME) } else { (it.glyph, if p.sel == Some(i) { YOU } else { soft }) };
                 text(glyph, RECT { left: self.px(10), right: self.px(42), ..r }, self.icons, tint, DT_CENTER);
-                let body = RECT { left: self.px(46), right: w - self.px(20), ..r };
+                let mut body = RECT { left: self.px(46), right: w - self.px(20), ..r };
+                if let Some(on) = it.switch {
+                    let b = Box2 { x: body.right as f32 - 32.0 * u, y: (r.top + r.bottom) as f32 / 2.0 - 9.0 * u, w: 32.0 * u, h: 18.0 * u };
+                    glass::solid(m.dc, b, 9.0 * u, if on { YOU } else { DIM }, if on { 0.95 } else { 0.40 });
+                    let x = if on { b.x + b.w - 15.0 * u } else { b.x + 3.0 * u };
+                    glass::solid(m.dc, Box2 { x, y: b.y + 3.0 * u, w: 12.0 * u, h: 12.0 * u }, 6.0 * u, rgb(255, 255, 255), 0.95);
+                    body.right -= self.px(44);
+                }
                 let note = text(&it.note, body, self.font, soft, DT_LEFT | DT_CALCRECT);
                 text(&it.note, body, self.font, soft, DT_RIGHT);
                 let end = if note > 0 { body.right - note - self.px(14) } else { body.right };
@@ -210,7 +230,7 @@ fn show(kind: Kind, tab: usize, items: Vec<Item>, anchor: RECT, right: bool, min
         let frost = glass::frost(x, y, w, h, app(|a| a.dpi as f32 / 96.0));
         let mut p = POINT::default();
         let _ = GetCursorPos(&mut p);
-        let pop = Pop { kind, tab, items, sel: None, keyed: false, scroll: 0, h, frost, born: Instant::now(), mouse: (p.x, p.y) };
+        let pop = Pop { kind, tab, items, sel: None, keyed: false, scroll: 0, h, frost, born: Instant::now(), mouse: (p.x, p.y), site: String::new(), jar: None, sure: false };
         app(|a| {
             a.pop = Some(pop);
             a.pop_on = 0.0;
@@ -230,7 +250,7 @@ fn show(kind: Kind, tab: usize, items: Vec<Item>, anchor: RECT, right: bool, min
 pub fn close() -> bool {
     let Some((wnd, main, menu)) = app(|a| {
         let p = a.pop.take()?;
-        a.pop_gone = Some(Instant::now());
+        a.pop_gone = Some((p.kind, Instant::now()));
         Some((a.pop_wnd, a.hwnd, !p.kind.quiet()))
     }) else {
         return false;
@@ -257,8 +277,8 @@ pub fn close_ask() {
 }
 
 /// The press that closes a popup also lands on its button, which must not open it again.
-pub fn just_closed() -> bool {
-    app(|a| a.pop_gone.is_some_and(|t| t.elapsed() < Duration::from_millis(250)))
+pub fn just_closed(kind: Kind) -> bool {
+    app(|a| a.pop_gone.is_some_and(|(k, t)| k == kind && t.elapsed() < Duration::from_millis(250)))
 }
 
 fn to_screen(r: RECT) -> RECT {
@@ -307,6 +327,100 @@ pub fn ask() {
     let (id, at, items) = app(|a| (a.active, a.pill().map_or(a.field(), |p| p.rect), question(a)));
     if !items.is_empty() {
         show(Kind::Ask, id, items, to_screen(at), true, 0);
+    }
+}
+
+/// Switches for `site`. Always the same rows, so they can change while the popup is open.
+fn site_items(a: &App, site: &str, jar: Option<usize>, sure: bool) -> Vec<Item> {
+    let mut v = vec![label(short_site(site))];
+    for (i, k) in perm::KINDS.iter().enumerate() {
+        let grant = a.grants.iter().find(|g| g.site == site && g.kind == i).map(|g| g.allow);
+        let note = match grant {
+            Some(_) => "",
+            None if a.cfg.may_ask(k.0) => "Hỏi trước",
+            None => "Không được hỏi",
+        };
+        v.push(Item { switch: Some(grant == Some(true)), ..item(k.3, k.2, note, P_KIND + i) });
+    }
+    v.push(item("\u{E72C}", "Đặt lại quyền của trang này", "", P_RESET));
+    v.push(gap());
+    v.push(match (jar, sure) {
+        (Some(1..), true) => item("\u{E74D}", "Bấm lần nữa để xoá, có thể bị đăng xuất", "", P_JAR),
+        _ => item("\u{E74D}", "Xoá cookie của trang này", &jar.map_or("…".into(), |n| n.to_string()), P_JAR),
+    });
+    if !a.private {
+        let note = if a.cfg.cookies == a.cookies { "Mọi trang" } else { "Từ lần mở sau" };
+        v.push(Item { switch: Some(a.cfg.cookies == "own"), ..item("\u{EA18}", "Chặn cookie bên thứ ba", note, P_THIRD) });
+        v.push(gap());
+        v.push(item("\u{E713}", "Quyền của mọi trang", "", C_PERMS));
+    }
+    v
+}
+
+/// Open the switches below the button at the start of the address.
+pub fn site() {
+    let Some((id, at, site, items, width)) = app(|a| {
+        let site = a.site()?;
+        let items = site_items(a, &site, None, false);
+        Some((a.active, a.site_rect(), site, items, a.px(370)))
+    }) else {
+        return;
+    };
+    show(Kind::Site, id, items, to_screen(at), false, width);
+    app(|a| {
+        if let Some(p) = a.pop.as_mut() {
+            p.site = site.clone();
+        }
+    });
+    let _ = perm::jar(id, &site, false);
+}
+
+/// Show the switches as they are now, if they are open.
+pub fn refresh_site() {
+    let open = app(|a| {
+        let p = a.pop.as_ref().filter(|p| p.kind == Kind::Site)?;
+        let items = site_items(a, &p.site, p.jar, p.sure);
+        a.pop.as_mut()?.items = items;
+        Some(())
+    });
+    if open.is_some() {
+        repaint();
+    }
+}
+
+pub fn set_jar(site: &str, n: usize) {
+    app(|a| {
+        if let Some(p) = a.pop.as_mut().filter(|p| p.kind == Kind::Site && p.site == site) {
+            (p.jar, p.sure) = (Some(n), false);
+        }
+    });
+    refresh_site();
+}
+
+/// A click on a switch, which leaves the popup open.
+fn flip(id: usize, site: &str, cmd: usize) {
+    match cmd {
+        P_RESET => drop(perm::reset(id, site)),
+        P_THIRD => app(|a| {
+            let to = if a.cfg.cookies == "own" { "all" } else { "own" };
+            a.cfg.set("cookies", to);
+            a.save("settings.txt", &a.cfg.to_text());
+        }),
+        P_JAR => {
+            let sure = app(|a| a.pop.as_mut().filter(|p| p.jar.is_some_and(|n| n > 0)).is_some_and(|p| std::mem::replace(&mut p.sure, true)));
+            if sure {
+                let _ = perm::jar(id, site, true);
+            }
+        }
+        _ => {
+            let kind = cmd - P_KIND;
+            let on = app(|a| a.grants.iter().any(|g| g.site == site && g.kind == kind && g.allow));
+            let _ = perm::switch(id, site, kind, !on);
+        }
+    }
+    refresh_site();
+    if cmd == P_THIRD {
+        refresh_settings(None);
     }
 }
 
@@ -403,7 +517,7 @@ pub fn logins(id: usize, found: &[vault::Entry], field: RECT) {
 }
 
 fn choose(i: usize) {
-    let Some((main, kind, tab, cmd)) = app(|a| {
+    let Some((main, kind, tab, cmd, site)) = app(|a| {
         let p = a.pop.as_ref()?;
         let it = p.items.get(i).filter(|i| !i.gap && !i.label)?;
         // A page could make the list appear right under a click that was meant for something else.
@@ -413,10 +527,13 @@ fn choose(i: usize) {
         if p.kind == Kind::Ask && (p.tab != a.active || p.born.elapsed() < Duration::from_millis(600)) {
             return None;
         }
-        Some((a.hwnd, p.kind, p.tab, it.cmd))
+        Some((a.hwnd, p.kind, p.tab, it.cmd, p.site.clone()))
     }) else {
         return;
     };
+    if kind == Kind::Site && cmd != C_PERMS {
+        return flip(tab, &site, cmd);
+    }
     close();
     match cmd {
         P_MARKS => marks(),

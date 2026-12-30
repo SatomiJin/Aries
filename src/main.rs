@@ -213,7 +213,7 @@ struct App {
     pop: Option<pop::Pop>,
     /// How visible the popup is, and when the last one closed.
     pop_on: f32,
-    pop_gone: Option<Instant>,
+    pop_gone: Option<(pop::Kind, Instant)>,
     /// When a login was last filled in; the page getting its focus back is not a new question.
     filled: Option<Instant>,
     /// A web view started ahead of time, so the next page does not wait for one.
@@ -243,8 +243,8 @@ struct App {
     small_icons: HFONT,
     big: HFONT,
     field_brush: HBRUSH,
-    /// Hover glow of: new, back, forward, reload, shield, menu.
-    glows: [f32; 6],
+    /// Hover glow of: new, back, forward, reload, shield, menu, site.
+    glows: [f32; 7],
     focused: bool,
     focus: f32,
     /// Loading line: opacity and phase.
@@ -451,6 +451,8 @@ enum Hit {
     Save,
     Ask,
     No,
+    /// What the page may use, inside the address field.
+    Site,
 }
 
 /// Button that appears beside the address on pages with a login or a question.
@@ -590,6 +592,18 @@ impl App {
         }
     }
 
+    /// Button at the start of the address field.
+    fn site_rect(&self) -> RECT {
+        let f = self.field();
+        RECT { right: f.left + self.px(34), ..f }
+    }
+
+    /// Site of the active tab, unless it shows a page of ours.
+    fn site(&self) -> Option<String> {
+        let t = self.tabs.iter().find(|t| t.id == self.active)?;
+        vault::site_of(&t.url).filter(|_| !t.url.starts_with(INTERNAL))
+    }
+
     /// The active tab shows our own start page.
     fn blank(&self) -> bool {
         let t = self.tabs.iter().find(|t| t.id == self.active);
@@ -682,6 +696,9 @@ impl App {
         if let Some(p) = self.pill().filter(|p| inside(p.rect)) {
             return if p.ask && x > p.rect.right - self.px(30) { Hit::No } else { p.hit };
         }
+        if inside(self.site_rect()) && self.site().is_some() {
+            return Hit::Site;
+        }
         if self.blank() {
             if let Some(i) = self.tiles().iter().position(|t| inside(t.2)) {
                 return Hit::Tile(i);
@@ -739,7 +756,7 @@ impl App {
             ease(&mut t.glow, over as u8 as f32, 0.01);
             ease(&mut t.on, (t.id == act) as u8 as f32, 0.01);
         }
-        let order = [Hit::New, Hit::Back, Hit::Forward, Hit::Reload, Hit::Shield, Hit::Menu];
+        let order = [Hit::New, Hit::Back, Hit::Forward, Hit::Reload, Hit::Shield, Hit::Menu, Hit::Site];
         for (g, h) in self.glows.iter_mut().zip(order) {
             ease(g, (hover == h) as u8 as f32, 0.01);
         }
@@ -844,6 +861,10 @@ impl App {
             let e = 1.5 * u;
             glass::solid(dc, Box2 { x: f.x - e, y: f.y - e, w: f.w + 2.0 * e, h: f.h + 2.0 * e }, 18.0 * u, YOU, self.focus);
             glass::smoked(dc, f, 16.0 * u, FIELD);
+            match self.site() {
+                Some(_) => icon(6, self.site_rect(), "\u{E9E9}"),
+                None => text("\u{E721}", self.site_rect(), self.icons, DIM, DT_CENTER),
+            }
 
             let cur = self.tabs.iter().find(|t| t.id == self.active);
             let b = self.buttons();
@@ -965,13 +986,13 @@ fn dotted(n: u64) -> String {
 
 /// Put child windows where the current size and DPI say they belong.
 fn relayout() {
-    let (edit, list, field, content, h, pad, full) =
-        app(|a| (a.edit, a.list, a.field(), a.content(), a.px(19), a.px(16), a.fullscreen.is_some()));
+    let (edit, list, field, left, content, h, pad, full) =
+        app(|a| (a.edit, a.list, a.field(), a.site_rect().right + a.px(4), a.content(), a.px(19), a.px(16), a.fullscreen.is_some()));
     let id = active();
     unsafe {
         let _ = ShowWindow(list, SW_HIDE);
         let y = (field.top + field.bottom - h) / 2;
-        let _ = MoveWindow(edit, field.left + pad, y, field.right - field.left - 2 * pad, h, true);
+        let _ = MoveWindow(edit, left, y, field.right - left - pad, h, true);
         let _ = ShowWindow(edit, if full { SW_HIDE } else { SW_SHOWNA });
         if let Some((ctl, _)) = view(id) {
             let _ = ctl.SetBounds(content);
@@ -3288,8 +3309,12 @@ fn click(hit: Hit) {
         Hit::Reload => command(C_RELOAD),
         Hit::Shield => command(C_SHIELD),
         // The press on the button already closed what was open.
-        Hit::Menu | Hit::Fill | Hit::Ask if pop::just_closed() => {}
+        Hit::Menu if pop::just_closed(pop::Kind::Menu) || pop::just_closed(pop::Kind::Marks) => {}
+        Hit::Fill if pop::just_closed(pop::Kind::Logins) => {}
+        Hit::Ask if pop::just_closed(pop::Kind::Ask) => {}
+        Hit::Site if pop::just_closed(pop::Kind::Site) => {}
         Hit::Menu => pop::menu(),
+        Hit::Site => pop::site(),
         Hit::Fill => fill_login(),
         Hit::Save => answer_offer(true),
         Hit::Ask => pop::ask(),
@@ -3719,7 +3744,7 @@ fn run() -> Res {
             small_icons: HFONT::default(),
             big: HFONT::default(),
             field_brush: CreateSolidBrush(FIELD),
-            glows: [0.0; 6],
+            glows: [0.0; 7],
             focused: false,
             focus: 0.0,
             load: 0.0,
