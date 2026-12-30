@@ -10,6 +10,15 @@ pub enum Kind {
     Menu,
     Marks,
     Logins,
+    /// What a page wants to use.
+    Ask,
+}
+
+impl Kind {
+    /// Leaves the keyboard to the page.
+    pub fn quiet(self) -> bool {
+        matches!(self, Kind::Logins | Kind::Ask)
+    }
 }
 
 /// Commands that only mean something inside a popup.
@@ -208,7 +217,7 @@ fn show(kind: Kind, tab: usize, items: Vec<Item>, anchor: RECT, right: bool, min
         });
         let _ = SetLayeredWindowAttributes(wnd, COLORREF(0), 0, LWA_ALPHA);
         let _ = SetWindowPos(wnd, Some(HWND_TOP), x, y, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
-        if kind != Kind::Logins && GetForegroundWindow() == main {
+        if !kind.quiet() && GetForegroundWindow() == main {
             let _ = SetActiveWindow(wnd);
             let _ = SetFocus(Some(wnd));
         }
@@ -222,7 +231,7 @@ pub fn close() -> bool {
     let Some((wnd, main, menu)) = app(|a| {
         let p = a.pop.take()?;
         a.pop_gone = Some(Instant::now());
-        Some((a.pop_wnd, a.hwnd, p.kind != Kind::Logins))
+        Some((a.pop_wnd, a.hwnd, !p.kind.quiet()))
     }) else {
         return false;
     };
@@ -241,6 +250,12 @@ pub fn close_logins() {
     }
 }
 
+pub fn close_ask() {
+    if app(|a| a.pop.as_ref().is_some_and(|p| p.kind == Kind::Ask)) {
+        close();
+    }
+}
+
 /// The press that closes a popup also lands on its button, which must not open it again.
 pub fn just_closed() -> bool {
     app(|a| a.pop_gone.is_some_and(|t| t.elapsed() < Duration::from_millis(250)))
@@ -255,11 +270,52 @@ fn to_screen(r: RECT) -> RECT {
     RECT { left: p.x, top: p.y, right: p.x + r.right - r.left, bottom: p.y + r.bottom - r.top }
 }
 
+/// The question of the site first in line in the active tab, and its answers. From here on it
+/// counts as seen: something asked later is not covered by a click meant for this.
+fn question(a: &mut App) -> Vec<Item> {
+    let Some(t) = a.tabs.iter_mut().find(|t| t.id == a.active) else { return vec![] };
+    let Some(site) = t.asks.first().map(|k| k.site.clone()) else { return vec![] };
+    let mut kinds = vec![];
+    for k in t.asks.iter_mut().filter(|k| k.site == site) {
+        k.seen = true;
+        if !kinds.contains(&k.kind) {
+            kinds.push(k.kind);
+        }
+    }
+    let mut v = vec![label(format!("{} muốn dùng:", short_site(&site)))];
+    v.extend(kinds.iter().map(|&k| label(format!("     •  {}", perm::KINDS[k].2))));
+    v.push(gap());
+    v.push(item("\u{E73E}", "Cho phép", "", C_ALLOW));
+    if !kinds.iter().any(|&k| perm::KINDS[k].0 == "notify") {
+        v.push(item("\u{E823}", "Chỉ lần này", "", C_ONCE));
+    }
+    v.push(item("\u{E711}", "Chặn", "", C_BLOCK));
+    v
+}
+
+/// The end of a host says whose it is, so a long one loses its beginning.
+fn short_site(site: &str) -> String {
+    let s = site.strip_prefix("https://").unwrap_or(site);
+    match s.chars().count() {
+        0..=42 => s.into(),
+        n => format!("…{}", s.chars().skip(n - 41).collect::<String>()),
+    }
+}
+
+/// Ask below the button beside the address.
+pub fn ask() {
+    let (id, at, items) = app(|a| (a.active, a.pill().map_or(a.field(), |p| p.rect), question(a)));
+    if !items.is_empty() {
+        show(Kind::Ask, id, items, to_screen(at), true, 0);
+    }
+}
+
 pub fn menu() {
     let pids = processes();
     let gpu: usize = pids.iter().filter(|p| p.1).map(|p| resident_mb(p.0)).sum();
     let total = used_mb();
     let (corner, items) = app(|a| {
+        let asked = question(a);
         let t = a.tabs.iter().find(|t| t.id == a.active);
         let url = t.map_or("", |t| &t.url);
         let live = a.tabs.iter().filter(|t| t.wv.is_some()).count();
@@ -267,6 +323,10 @@ pub fn menu() {
             label(format!("Bộ nhớ {total} MB (GPU {gpu} MB)  ·  {live}/{} tab đang chạy", a.tabs.len())),
             gap(),
         ];
+        if !asked.is_empty() {
+            v.extend(asked); // here the keyboard reaches it
+            v.push(gap());
+        }
         if let Some(new) = &a.fresh {
             v.push(item("\u{E777}", format!("Mở lại để dùng bản {new}"), "", C_RELAUNCH));
             v.push(gap());
@@ -301,6 +361,9 @@ pub fn menu() {
         }
         v.push(gap());
         v.push(Item { checked: a.shield.active_on(url), ..item("\u{EA18}", "Chặn quảng cáo ở trang này", "", C_SHIELD) });
+        if !a.private {
+            v.push(item("\u{E72E}", "Quyền của trang web", "", C_PERMS));
+        }
         v.push(Item { checked: t.is_some_and(|t| t.keep), ..item("\u{E706}", "Giữ tab này luôn thức", "", C_KEEP) });
         v.push(item("\u{E708}", "Giải phóng các tab nền ngay", "", C_SLEEP_ALL));
         (a.buttons()[4].1, v)
@@ -345,6 +408,9 @@ fn choose(i: usize) {
         let it = p.items.get(i).filter(|i| !i.gap && !i.label)?;
         // A page could make the list appear right under a click that was meant for something else.
         if p.kind == Kind::Logins && !p.keyed && p.born.elapsed() < Duration::from_millis(350) {
+            return None;
+        }
+        if p.kind == Kind::Ask && (p.tab != a.active || p.born.elapsed() < Duration::from_millis(600)) {
             return None;
         }
         Some((a.hwnd, p.kind, p.tab, it.cmd))
@@ -452,7 +518,7 @@ pub extern "system" fn pop_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
             WM_SYSKEYDOWN => drop(close()),
             WM_SYSKEYUP => {} // letting go of Alt after Alt+F must not open a system menu
             WM_ACTIVATE if (wp.0 & 0xffff) as u32 == WA_INACTIVE => drop(close()),
-            WM_MOUSEACTIVATE if app(|a| a.pop.as_ref().is_none_or(|p| p.kind == Kind::Logins)) => return LRESULT(MA_NOACTIVATE as isize),
+            WM_MOUSEACTIVATE if app(|a| a.pop.as_ref().is_none_or(|p| p.kind.quiet())) => return LRESULT(MA_NOACTIVATE as isize),
             WM_ERASEBKGND => return LRESULT(1),
             WM_PAINT => {
                 let mut ps = PAINTSTRUCT::default();
@@ -471,6 +537,14 @@ pub extern "system" fn pop_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn long_hosts_keep_their_end() {
+        assert_eq!(short_site("https://meet.google.com"), "meet.google.com");
+        assert_eq!(short_site("http://localhost:80"), "http://localhost:80");
+        let s = short_site(&format!("https://google.com.{}.evil.example", "a".repeat(80)));
+        assert!(s.starts_with('…') && s.ends_with(".evil.example") && s.chars().count() == 42);
+    }
 
     #[test]
     fn arrows_skip_what_cannot_be_chosen() {

@@ -8,6 +8,7 @@ mod brave;
 mod cfg;
 mod glass;
 mod install;
+mod perm;
 mod pop;
 mod shield;
 mod tor;
@@ -120,6 +121,10 @@ const C_DEVTOOLS: usize = 33;
 const C_BOOKMARKS: usize = 34;
 const C_CLEAR_DATA: usize = 35;
 const C_RELAUNCH: usize = 36;
+const C_ALLOW: usize = 37;
+const C_ONCE: usize = 38;
+const C_BLOCK: usize = 39;
+const C_PERMS: usize = 40;
 const C_TAB: usize = 100; // 101..=109
 const C_MARK: usize = 1000;
 
@@ -155,6 +160,10 @@ struct Tab {
     /// Login just typed (site, user, password), and one waiting for a yes or no.
     typed: Option<(String, String, String, Instant)>,
     offer: Option<(String, String, String)>,
+    /// What the page asked to use, oldest first.
+    asks: Vec<perm::Ask>,
+    /// Something was allowed for this visit only.
+    lent: bool,
     /// Zoom we expect the page to have; anything else means the user changed it.
     zoom: f64,
     /// Animated position, width, hover and selection. Width < 0 means not placed yet.
@@ -194,6 +203,9 @@ struct App {
     drag: Option<Drag>,
     /// Page zoom per site.
     zooms: HashMap<String, f64>,
+    grants: Vec<perm::Grant>,
+    /// The cookie rule the engine was started with.
+    cookies: String,
     hwnd: HWND,
     edit: HWND,
     list: HWND,
@@ -437,14 +449,16 @@ enum Hit {
     Choice(usize),
     Fill,
     Save,
-    NoSave,
+    Ask,
+    No,
 }
 
-/// Button that appears beside the address on pages with a login.
+/// Button that appears beside the address on pages with a login or a question.
 struct Pill {
     rect: RECT,
     label: String,
-    /// Asking to save, so it also has a "no".
+    hit: Hit,
+    /// A question, so it also has a "no".
     ask: bool,
 }
 
@@ -555,14 +569,15 @@ impl App {
 
     fn pill(&self) -> Option<Pill> {
         let t = self.tabs.iter().find(|t| t.id == self.active)?;
-        let (label, width, ask) = match (&t.offer, t.logins) {
-            (Some(_), _) => ("Lưu mật khẩu?".to_string(), 172, true),
+        let (label, width, hit) = match (&t.offer, t.logins) {
+            _ if !t.asks.is_empty() => ("Cho phép?".to_string(), 142, Hit::Ask),
+            (Some(_), _) => ("Lưu mật khẩu?".to_string(), 172, Hit::Save),
             (None, 0) => return None,
-            (None, 1) => ("Điền".to_string(), 80, false),
-            (None, n) => (format!("Điền ({n})"), 100, false),
+            (None, 1) => ("Điền".to_string(), 80, Hit::Fill),
+            (None, n) => (format!("Điền ({n})"), 100, Hit::Fill),
         };
         let right = self.client().right - self.px(108);
-        Some(Pill { rect: RECT { left: right - self.px(width), top: self.px(45), right, bottom: self.px(77) }, label, ask })
+        Some(Pill { rect: RECT { left: right - self.px(width), top: self.px(45), right, bottom: self.px(77) }, label, hit, ask: hit != Hit::Fill })
     }
 
     fn field(&self) -> RECT {
@@ -665,11 +680,7 @@ impl App {
             }
         }
         if let Some(p) = self.pill().filter(|p| inside(p.rect)) {
-            return match p.ask {
-                true if x > p.rect.right - self.px(30) => Hit::NoSave,
-                true => Hit::Save,
-                false => Hit::Fill,
-            };
+            return if p.ask && x > p.rect.right - self.px(30) { Hit::No } else { p.hit };
         }
         if self.blank() {
             if let Some(i) = self.tiles().iter().position(|t| inside(t.2)) {
@@ -837,13 +848,13 @@ impl App {
             let cur = self.tabs.iter().find(|t| t.id == self.active);
             let b = self.buttons();
             if let Some(p) = self.pill() {
-                let lit = matches!(self.hover, Hit::Fill | Hit::Save);
+                let lit = self.hover == p.hit;
                 glass::solid(dc, p.rect.into(), 16.0 * u, if p.ask { ME } else { YOU }, if lit { 0.50 } else { 0.32 });
                 glass::glass(dc, p.rect.into(), 16.0 * u, 0.5);
                 text("\u{E8D7}", RECT { right: p.rect.left + self.px(34), ..p.rect }, self.icons, TEXT, DT_CENTER);
                 text(&p.label, RECT { left: p.rect.left + self.px(34), ..p.rect }, self.font, TEXT, DT_LEFT);
                 if p.ask {
-                    let c = if self.hover == Hit::NoSave { TEXT } else { DIM };
+                    let c = if self.hover == Hit::No { TEXT } else { DIM };
                     text("\u{E711}", RECT { left: p.rect.right - self.px(30), ..p.rect }, self.small_icons, c, DT_CENTER);
                 }
             }
@@ -1000,6 +1011,8 @@ fn new_tab(url: &str, title: &str) -> usize {
             logins: 0,
             typed: None,
             offer: None,
+            asks: vec![],
+            lent: false,
             zoom: 1.0,
             x: 0.0,
             w: -1.0,
@@ -1190,6 +1203,7 @@ fn attach(id: usize, ctl: ICoreWebView2Controller) -> Res {
             s.SetIsGeneralAutofillEnabled(true)?;
         }
         let _ = apply_profile(&wv);
+        let _ = perm::load(&wv);
         wire_events(id, &ctl, &wv)?;
 
         let is_active = active() == id;
@@ -1273,6 +1287,14 @@ fn wire_events(id: usize, ctl: &ICoreWebView2Controller, wv: &ICoreWebView2) -> 
                     return Ok(());
                 }
                 on_page_message(id, &wv, &source, &msg)
+            })),
+            &mut tok,
+        )?;
+
+        wv.add_PermissionRequested(
+            &PermissionRequestedEventHandler::create(Box::new(move |_, args| {
+                let Some(args) = args else { return Ok(()) };
+                perm::on_ask(id, args)
             })),
             &mut tok,
         )?;
@@ -1484,6 +1506,7 @@ fn on_request(id: usize, args: &ICoreWebView2WebResourceRequestedEventArgs) -> R
 }
 
 fn on_nav_start(id: usize, wv: &ICoreWebView2, url: String) -> Res {
+    perm::cancel(id);
     let new_host = tab(id, |t| {
         t.nav_url = url.clone();
         t.loading = true;
@@ -1594,6 +1617,7 @@ fn on_new_window(from: usize, args: ICoreWebView2NewWindowRequestedEventArgs) ->
 
 /// Stop the web engine of a tab but keep the tab; it reloads when opened again.
 fn discard(id: usize) {
+    perm::cancel(id);
     let ctl = tab(id, |t| {
         t.wv = None;
         t.suspended = false;
@@ -1610,6 +1634,7 @@ fn discard(id: usize) {
 }
 
 fn close_tab(id: usize) {
+    perm::cancel(id);
     let Some((ctl, opener, was_active, next)) = app(|a| {
         let i = a.tabs.iter().position(|t| t.id == id)?;
         let t = a.tabs.remove(i);
@@ -1668,6 +1693,13 @@ fn playing(wv: &ICoreWebView2) -> bool {
     wv.cast::<ICoreWebView2_8>().is_ok_and(|w| read_bool(|b| unsafe { w.IsDocumentPlayingAudio(b) }))
 }
 
+impl App {
+    /// The tab must not be put to sleep.
+    fn awake(&self, t: &Tab) -> bool {
+        t.keep || perm::needed(&self.grants, t.lent, &t.url)
+    }
+}
+
 /// Periodic housekeeping: sleep, discard, GPU watchdog, save session.
 fn maintain(force: bool) {
     let (act, minimized) = app(|a| (a.active, a.minimized));
@@ -1675,7 +1707,7 @@ fn maintain(force: bool) {
     let live: Vec<_> = app(|a| {
         a.tabs
             .iter()
-            .filter(|t| !t.keep && (t.id != act || minimized))
+            .filter(|t| !a.awake(t) && (t.id != act || minimized))
             .filter_map(|t| Some((t.id, t.wv.clone()?, t.hidden_since.elapsed(), t.suspended, !t.dirty && !t.loading && t.id != act)))
             .collect()
     });
@@ -1719,7 +1751,7 @@ fn maintain(force: bool) {
 fn shed(limit: usize) {
     let mut idle: Vec<_> = app(|a| {
         let act = a.active;
-        let free = |t: &&Tab| t.id != act && !t.keep && !t.dirty && !t.loading && t.hidden_since.elapsed().as_secs() >= 60;
+        let free = |t: &&Tab| t.id != act && !a.awake(t) && !t.dirty && !t.loading && t.hidden_since.elapsed().as_secs() >= 60;
         a.tabs.iter().filter(free).filter_map(|t| Some((t.hidden_since, t.id, t.wv.clone()?))).collect()
     });
     idle.sort_by_key(|t| t.0);
@@ -2110,6 +2142,9 @@ fn refresh_settings(toast: Option<&str>) {
             "marks": a.marks,
             "history": a.history.iter().rev().collect::<Vec<_>>(),
             "allow": allow,
+            "kinds": perm::KINDS.map(|k| (k.0, k.2)),
+            "perms": a.grants.iter().map(|g| (&g.site, perm::KINDS[g.kind].0, g.allow)).collect::<Vec<_>>(),
+            "cookiesNow": a.cookies,
             "total": a.total,
             "updating": a.updating,
             "filters": shield::age_text(&a.dir.join("filters")),
@@ -2221,6 +2256,16 @@ fn on_internal(id: usize, text: &str) {
                 a.save_allow();
             });
             None
+        }
+        "perm_set" => {
+            let ok = view(id).is_some_and(|v| perm::change(&v.1, &s("site"), &s("k"), &s("v")).is_ok());
+            return if !ok { refresh_settings(Some("Không đổi được quyền này")) };
+        }
+        c @ ("cookies" | "cookies_del") => {
+            if let Some((_, wv)) = view(id) {
+                let _ = perm::cookies(id, &wv, (c == "cookies_del").then(|| s("v")));
+            }
+            return;
         }
         "filters" => {
             update_filters();
@@ -2830,7 +2875,7 @@ fn step_tab(by: isize) {
 fn command(cmd: usize) {
     let id = active();
     let wv = view(id).map(|v| v.1);
-    if app(|a| a.private) && matches!(cmd, C_SETTINGS | C_PASSWORDS | C_HISTORY | C_BOOKMARK | C_BOOKMARKS | C_CLEAR_DATA | C_CLEAR_HISTORY) {
+    if app(|a| a.private) && matches!(cmd, C_SETTINGS | C_PASSWORDS | C_HISTORY | C_BOOKMARK | C_BOOKMARKS | C_CLEAR_DATA | C_CLEAR_HISTORY | C_PERMS) {
         return; // these belong to the normal window
     }
     unsafe {
@@ -2945,6 +2990,10 @@ fn command(cmd: usize) {
             C_HISTORY => open_settings("history"),
             C_BOOKMARKS => open_settings("bookmarks"),
             C_CLEAR_DATA => open_settings("data"),
+            C_PERMS => open_settings("permissions"),
+            C_ALLOW => perm::answer(perm::Answer::Allow),
+            C_ONCE => perm::answer(perm::Answer::Once),
+            C_BLOCK => perm::answer(perm::Answer::Block),
             C_FILL => fill_login(),
             C_SLEEP_ALL => maintain(true),
             C_DOWNLOADS => {
@@ -3179,9 +3228,12 @@ fn on_tor(step: tor::Step) {
     redraw();
 }
 
-fn engine_args(private: bool, route: &Route) -> String {
+fn engine_args(private: bool, route: &Route, cookies: &str) -> String {
     // One renderer per site instead of one per tab, and no Edge extras.
     let mut args = String::from("--process-per-site --disable-features=msWebOOUI,msPdfOOUI,Translate");
+    if cookies == "own" {
+        args += " --test-third-party-cookie-phaseout"; // the engine has no setting for this
+    }
     if let (true, Route::Via(proxy)) = (private, route) {
         let host = proxy.split_once("://").and_then(|p| p.1.rsplit_once(':')).map_or("", |p| p.0);
         // Names are looked up by the proxy, and calls (WebRTC) may not go around it.
@@ -3193,13 +3245,13 @@ fn engine_args(private: bool, route: &Route) -> String {
 }
 
 fn start_engine() -> Res {
-    let (dir, private, route) = app(|a| (a.dir.join(if a.private { "private" } else { "profile" }), a.private, a.route.clone()));
+    let (dir, private, route, cookies) = app(|a| (a.dir.join(if a.private { "private" } else { "profile" }), a.private, a.route.clone(), a.cookies.clone()));
     if private && route == Route::Unset {
         return Ok(());
     }
     let options = CoreWebView2EnvironmentOptions::default();
     unsafe {
-        options.set_additional_browser_arguments(engine_args(private, &route));
+        options.set_additional_browser_arguments(engine_args(private, &route, &cookies));
         options.set_enable_tracking_prevention(false); // the shield does this job
         let options: ICoreWebView2EnvironmentOptions = options.into();
         let done = CreateCoreWebView2EnvironmentCompletedHandler::create(Box::new(|err, env| {
@@ -3236,11 +3288,13 @@ fn click(hit: Hit) {
         Hit::Reload => command(C_RELOAD),
         Hit::Shield => command(C_SHIELD),
         // The press on the button already closed what was open.
-        Hit::Menu | Hit::Fill if pop::just_closed() => {}
+        Hit::Menu | Hit::Fill | Hit::Ask if pop::just_closed() => {}
         Hit::Menu => pop::menu(),
         Hit::Fill => fill_login(),
         Hit::Save => answer_offer(true),
-        Hit::NoSave => answer_offer(false),
+        Hit::Ask => pop::ask(),
+        Hit::No if tab(active(), |t| !t.asks.is_empty()) == Some(true) => perm::answer(perm::Answer::Later),
+        Hit::No => answer_offer(false),
         Hit::Tile(i) => {
             if let Some(url) = app(|a| a.tiles().get(i).map(|t| t.1.clone())) {
                 go(&url);
@@ -3404,7 +3458,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
             }
             WM_TIMER if wp.0 == T_DROPS => move_drops(),
             // An open menu is part of this window, so the title bar should not go grey.
-            WM_NCACTIVATE if wp.0 == 0 && app(|a| a.pop.as_ref().is_some_and(|p| p.kind != pop::Kind::Logins)) => {
+            WM_NCACTIVATE if wp.0 == 0 && app(|a| a.pop.as_ref().is_some_and(|p| !p.kind.quiet())) => {
                 return DefWindowProcW(hwnd, msg, WPARAM(1), lp);
             }
             WM_ACTIVATE => {
@@ -3461,6 +3515,8 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                         (t.creating, t.loading, t.suspended) = (false, false, false);
                         t.script_ids.clear();
                         t.script_host.clear();
+                        t.asks.clear();
+                        t.lent = false;
                     }
                 });
                 let _ = start_engine();
@@ -3630,6 +3686,8 @@ fn run() -> Res {
             choosing: false,
             drag: None,
             zooms: HashMap::new(),
+            grants: vec![],
+            cookies: String::new(),
             hwnd, edit, list, pop_wnd,
             pop: None,
             pop_on: 0.0,
@@ -3694,6 +3752,7 @@ fn run() -> Res {
         };
         a.make_fonts();
         a.cfg = cfg::Cfg::parse(&a.lines("settings.txt"));
+        a.cookies = a.cfg.cookies.clone();
         a.vault = vault::Vault::open(a.dir.join("passwords.dat"));
         a.zooms = a.lines("zoom.txt").iter().filter_map(|l| l.split_once('\t')).filter_map(|(h, z)| Some((h.to_string(), z.parse().ok()?))).collect();
         if !private {
@@ -3837,9 +3896,9 @@ mod tests {
 
     #[test]
     fn private_windows_cannot_go_around_the_proxy() {
-        let via = engine_args(true, &Route::Via("socks5://127.0.0.1:9050".into()));
+        let via = engine_args(true, &Route::Via("socks5://127.0.0.1:9050".into()), "own");
         assert!(via.contains("--proxy-server=socks5://127.0.0.1:9050 ") && via.contains("EXCLUDE 127.0.0.1\""));
-        assert!(!engine_args(true, &Route::Direct).contains("proxy"));
+        assert!(!engine_args(true, &Route::Direct, "all").contains("proxy"));
     }
 
     #[test]

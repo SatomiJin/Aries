@@ -33,7 +33,7 @@ const el = (tag, props = {}, ...kids) => {
   for (const [k, v] of Object.entries(props)) k.startsWith("on") ? e.addEventListener(k.slice(2), v) : k in e ? (e[k] = v) : e.setAttribute(k, v);
   e.append(...kids.filter((k) => k != null)); return e;
 };
-let S = null, find = "", shown = {}, editing = null, hfind = "";
+let jar = null, S = null, find = "", shown = {}, editing = null, hfind = "";
 const btn = (t, f, cls = "") => el("button", { onclick: f, className: cls }, t);
 const row = (title, note, ...ctl) => el("div", { className: "row" }, el("div", {}, el("div", { className: "cut" }, title), note ? el("small", { className: "cut" }, note) : null), ...ctl);
 const toggle = (k, title, note) => row(title, note, el("input", { type: "checkbox", checked: S.cfg[k], ariaLabel: title, onchange: (e) => send("set", { k, v: String(e.target.checked) }) }));
@@ -68,6 +68,13 @@ const sections = {
   shield: ["Chặn quảng cáo", () => [el("p", {}, `Cậu & tớ đã cùng chặn ${S.total.toLocaleString("vi")} quảng cáo và trình theo dõi.`),
     row("Bộ lọc", S.filters, btn(S.updating ? "Đang cập nhật…" : "Cập nhật", () => send("filters"))),
     ...S.allow.map((h) => row(h, "Đang tắt chặn ở trang này", btn("Bật lại", () => send("allow_del", { v: h }))))]],
+  permissions: ["Quyền của trang web", () => [
+    el("p", {}, "Trang web phải hỏi trước khi dùng những thứ này. Tắt một mục thì trang mới không được hỏi nữa; trang đã cho phép ở dưới vẫn dùng được."),
+    ...S.kinds.map(([k, name]) => toggle(k, name, { camera: "Gọi video, quét mã", mic: "Gọi thoại, ghi âm", notify: "Tin nhắn, lịch hẹn. Chỉ báo khi tab đang mở", location: "Bản đồ, giao hàng", clipboard: "Trang đọc thứ bạn vừa sao chép" }[k])),
+    el("p", { style: "margin-top:16px" }, "Trang được dùng camera, micro hoặc thông báo sẽ không bị cho ngủ ở tab nền."),
+    el("div", { className: "list" }, ...(S.perms.length ? S.perms.map(([site, k, allow]) => {
+      const name = S.kinds.find((x) => x[0] === k)[1], s = el("select", { ariaLabel: `${name} ở ${site}`, onchange: (e) => send("perm_set", { site, k, v: e.target.value }) }, ...[["allow", "Cho phép"], ["block", "Chặn"], ["ask", "Hỏi lại"]].map(([v, t]) => el("option", { value: v }, t)));
+      s.value = allow ? "allow" : "block"; return row(site.replace("https://", ""), name, s); }) : [el("div", { className: "none" }, "Chưa có trang nào được cho phép hay bị chặn.")]))]],
   search: ["Tìm kiếm", () => [choose("engine", "Công cụ tìm kiếm", "Dùng cho thanh địa chỉ", [["google", "Google"], ["duckduckgo", "DuckDuckGo"], ["bing", "Bing"], ["coccoc", "Cốc Cốc"]]),
     toggle("suggest", "Gợi ý khi gõ", "Chữ đang gõ được gửi tới Google để lấy gợi ý. Tắt thì chỉ gợi ý từ lịch sử và dấu trang")]],
   start: ["Khởi động", () => [toggle("restore", "Mở lại các tab lần trước", "Tab cũ nằm ngủ cho tới khi bạn bấm vào"),
@@ -89,7 +96,12 @@ const sections = {
   history: ["Lịch sử", () => { const h = S.history.filter((u) => u.toLowerCase().includes(hfind.toLowerCase())).slice(0, 200);
     return [el("div", { className: "bar" }, el("input", { id: "hfind", type: "search", placeholder: "Tìm trong lịch sử", value: hfind, oninput: (e) => { hfind = e.target.value; draw("hfind"); } }), btn("Xoá tất cả", sure("Xoá toàn bộ lịch sử?", () => send("hist_clear")), "bad")),
       el("div", { className: "list" }, ...(h.length ? h.map((u) => row(u.replace(/^https?:\/\//, ""), "", btn("Mở", () => send("open", { url: u }), "ico"), btn("Xoá", () => send("hist_del", { v: u }), "ico bad"))) : [el("div", { className: "none" }, "Trống.")]))]; }],
-  data: ["Dữ liệu duyệt web", () => [row("Bộ nhớ đệm", "Ảnh và file tạm. Không bị đăng xuất", btn("Xoá", () => send("clear", { v: "cache" }))),
+  data: ["Cookie và dữ liệu", () => [
+    choose("cookies", "Cho phép cookie", "Chặn cookie bên thứ ba thì khó bị theo dõi hơn, nhưng vài nút đăng nhập hoặc khung nhúng có thể hỏng", [["all", "Tất cả"], ["own", "Chặn bên thứ ba"]]),
+    S.cfg.cookies !== S.cookiesNow ? row("Cần mở lại Aries", "Thay đổi về cookie dùng từ lần mở kế tiếp", btn("Mở lại", () => send("relaunch"), "main")) : null,
+    row("Cookie theo từng trang", jar ? `${jar.length} trang đang lưu cookie` : "Xem trang nào đang lưu cookie và xoá riêng từng trang", btn(jar ? "Ẩn" : "Xem", () => { if (jar) { jar = null; draw(); } else send("cookies"); })),
+    jar && el("div", { className: "list" }, ...jar.map(([site, n]) => row(site, `${n} cookie`, btn("Xoá", sure(`Xoá cookie của ${site}? Bạn có thể bị đăng xuất khỏi trang này.`, () => send("cookies_del", { v: site })), "ico bad")))),
+    row("Bộ nhớ đệm", "Ảnh và file tạm. Không bị đăng xuất", btn("Xoá", () => send("clear", { v: "cache" }))),
     row("Cookie và dữ liệu trang", "Bạn sẽ bị đăng xuất khỏi mọi trang. Mật khẩu đã lưu không mất", btn("Xoá", sure("Đăng xuất khỏi mọi trang web?", () => send("clear", { v: "site" })), "bad"))]],
   about: ["Giới thiệu", () => [toggle("update", "Tự cập nhật Aries", "Lấy bản mới từ GitHub mỗi vài giờ, dùng từ lần mở kế tiếp"),
     row(S.fresh ? `Bản ${S.fresh} đã sẵn sàng` : "Bản mới", S.fresh ? "Mở lại Aries để dùng" : S.checking ? "Đang kiểm tra…" : S.updateNote || "Chưa kiểm tra", S.fresh ? btn("Mở lại", () => send("relaunch"), "main") : S.checking ? null : btn("Kiểm tra", () => send("check"))),
@@ -111,6 +123,7 @@ const hear = ({ data }) => {
   if (m.toast) { const t = document.getElementById("toast"); t.textContent = m.toast; t.className = "on"; clearTimeout(gone); gone = setTimeout(() => (t.className = ""), 3500); }
   if (m.reveal) { shown[m.reveal.id] = m.reveal.pass; setTimeout(() => { delete shown[m.reveal.id]; draw(); }, 30000); draw(); }
   if (m.saved) editing = null;
+  if (m.cookies) { jar = m.cookies; draw(); }
   if (m.state) { const first = !S; S = m.state; draw(); if (first) { mark(); document.getElementById(location.hash.slice(1))?.scrollIntoView({ behavior: "instant" }); } }
 };
 document.addEventListener("visibilitychange", () => { if (document.hidden) { shown = {}; if (S) draw(); } else if (port) send("state"); });

@@ -28,6 +28,7 @@ Lệnh này tăng số phiên bản, commit mọi thay đổi, gắn tag và pus
 - `src/pop.rs`: menu kiểu kính, danh sách dấu trang, gợi ý tài khoản dưới ô đăng nhập
 - `src/shield.rs`: chặn quảng cáo
 - `src/page.js`: script chạy trong trang: ẩn quảng cáo, nhận ra ô đăng nhập
+- `src/perm.rs`: quyền của trang web (camera, micro, thông báo, vị trí, bộ nhớ tạm) và cookie
 - `src/vault.rs`: kho mật khẩu, mã hoá bằng DPAPI (chỉ mở được bằng tài khoản Windows này); nhập từ CSV
 - `src/brave.rs`: kéo dấu trang và lịch sử từ Brave (chỉ đọc, không đụng kho mật khẩu của Brave)
 - `src/install.rs`: đăng ký với Windows; chạy `Aries.exe --install` hoặc `--uninstall`, hay bấm trong Cài đặt

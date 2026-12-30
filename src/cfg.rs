@@ -27,6 +27,14 @@ pub struct Cfg {
     pub proxy: String,
     /// Fetch new versions from GitHub.
     pub update: bool,
+    /// Which cookies are kept: all, or only the visited site's own.
+    pub cookies: String,
+    /// Whether sites may ask for these; otherwise the answer is no.
+    pub camera: bool,
+    pub mic: bool,
+    pub notify: bool,
+    pub location: bool,
+    pub clipboard: bool,
 }
 
 /// `scheme://host:port` and nothing else: it ends up on a command line.
@@ -55,6 +63,12 @@ impl Default for Cfg {
             private: "ask".into(),
             proxy: String::new(),
             update: true,
+            cookies: "all".into(),
+            camera: true,
+            mic: true,
+            notify: true,
+            location: true,
+            clipboard: true,
         }
     }
 }
@@ -86,6 +100,12 @@ impl Cfg {
             "suggest" => put(&mut self.suggest, v, |_| true),
             "restore" => put(&mut self.restore, v, |_| true),
             "update" => put(&mut self.update, v, |_| true),
+            "cookies" => put(&mut self.cookies, v, |s| ["all", "own"].contains(&s.as_str())),
+            "camera" => put(&mut self.camera, v, |_| true),
+            "mic" => put(&mut self.mic, v, |_| true),
+            "notify" => put(&mut self.notify, v, |_| true),
+            "location" => put(&mut self.location, v, |_| true),
+            "clipboard" => put(&mut self.clipboard, v, |_| true),
             "drops" => put(&mut self.drops, v, |_| true),
             "offer" => put(&mut self.offer, v, |_| true),
             "autofill" => put(&mut self.autofill, v, |_| true),
@@ -105,6 +125,8 @@ impl Cfg {
             "discard": self.discard, "live": self.live, "scheme": self.scheme, "drops": self.drops,
             "downloads": self.downloads, "offer": self.offer, "autofill": self.autofill,
             "ram": self.ram, "private": self.private, "proxy": self.proxy, "update": self.update,
+            "cookies": self.cookies, "camera": self.camera, "mic": self.mic, "notify": self.notify,
+            "location": self.location, "clipboard": self.clipboard,
         })
     }
 
@@ -112,6 +134,11 @@ impl Cfg {
         let all = self.to_json();
         let row = |(k, v): (&String, &Value)| format!("{k}={}", v.as_str().map_or_else(|| v.to_string(), Into::into));
         all.as_object().map(|o| o.iter().map(row).collect::<Vec<_>>().join("\n")).unwrap_or_default()
+    }
+
+    /// Whether sites may ask for this permission (see `perm::KINDS`).
+    pub fn may_ask(&self, key: &str) -> bool {
+        self.to_json()[key].as_bool().unwrap_or(false)
     }
 
     pub fn search_base(&self) -> &'static str {
@@ -144,6 +171,8 @@ mod tests {
         assert!(!c.set("sleep", "3") && !c.set("engine", "x") && !c.set("nope", "1"));
         assert!(c.set("proxy", "socks5://127.0.0.1:1080") && c.set("ram", "0"));
         assert!(!c.set("proxy", "socks5://a:1 --no-sandbox") && !c.set("proxy", "a:1") && !c.set("proxy", "http://a\"b:1"));
+        assert!(c.set("camera", "false") && c.set("cookies", "own") && !c.set("cookies", "x"));
+        assert!(!c.may_ask("camera") && crate::perm::KINDS.iter().skip(1).all(|k| c.may_ask(k.0)));
         assert!(c.set("downloads", "D:\\Tải về=1"));
         let lines: Vec<String> = c.to_text().lines().map(Into::into).collect();
         let d = Cfg::parse(&lines);
