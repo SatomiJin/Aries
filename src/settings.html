@@ -1,0 +1,124 @@
+<!doctype html><html lang="vi"><meta charset="utf-8"><title>Cài đặt</title><style>
+:root{color-scheme:dark;--t:#ecedf2;--d:#9a9eae;--you:#729cff;--me:#ff8c6b;--g:rgba(255,255,255,.065);--r:rgba(255,255,255,.13)}
+*{box-sizing:border-box}html{scroll-behavior:smooth;scroll-padding-top:28px}
+body{margin:0;font:14px/1.5 "Segoe UI",sans-serif;color:var(--t);background:#14151c}
+body:before{content:"";position:fixed;inset:0;z-index:-1;background:radial-gradient(50% 55% at 12% 8%,#729cff55,transparent),radial-gradient(45% 50% at 92% 18%,#ff8c6b40,transparent),radial-gradient(60% 45% at 55% 108%,#9a74ff4d,transparent)}
+.wrap{display:grid;grid-template-columns:210px minmax(0,740px);gap:36px;max-width:1040px;margin:0 auto;padding:36px 24px 120px}
+nav{position:sticky;top:36px;align-self:start;display:grid;gap:2px}
+nav b{font:300 28px "Segoe UI";margin:0 0 14px 14px;background:linear-gradient(90deg,var(--you),var(--me));-webkit-background-clip:text;color:transparent}
+nav a{color:var(--d);text-decoration:none;padding:7px 14px;border-radius:12px;transition:.18s}nav a:hover,nav a.on{color:var(--t);background:var(--g)}
+section{background:linear-gradient(rgba(255,255,255,.10),rgba(255,255,255,.04));border:1px solid var(--r);border-radius:22px;padding:20px 24px;margin-bottom:20px}
+h2{font-size:17px;font-weight:600;margin:0 0 4px}p{color:var(--d);margin:0 0 10px}
+.row{display:flex;align-items:center;gap:12px;padding:11px 0;border-top:1px solid rgba(255,255,255,.07)}.row>div:first-child{flex:1;min-width:0}
+.row small{display:block;color:var(--d)}.list .cut{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+button,select,input:not([type=checkbox]){font:inherit;color:var(--t);background:var(--g);border:1px solid var(--r);border-radius:12px;padding:7px 14px;transition:.18s}
+select option{background:#23252d}button{cursor:pointer}button:hover,select:hover{background:rgba(255,255,255,.14)}button.main{background:linear-gradient(90deg,#729cffcc,#9a83e6cc)}
+button.bad:hover{background:#ff6b6b55}button.ico{padding:5px 10px}
+:focus-visible{outline:2px solid var(--you);outline-offset:2px}
+input[type=checkbox]{appearance:none;width:42px;height:24px;border-radius:12px;background:rgba(255,255,255,.14);position:relative;cursor:pointer;transition:.2s;margin:0}
+input[type=checkbox]:after{content:"";position:absolute;width:18px;height:18px;border-radius:9px;background:#fff;top:3px;left:3px;transition:.2s}
+input[type=checkbox]:checked{background:linear-gradient(90deg,var(--you),var(--me))}input[type=checkbox]:checked:after{left:21px}
+.bar{display:flex;gap:8px;flex-wrap:wrap;margin:10px 0}.bar input{flex:1;min-width:140px}.list{max-height:380px;overflow:auto}.none{color:var(--d);padding:14px 0}
+code{font:13px Consolas,monospace;background:#0004;padding:2px 8px;border-radius:7px;user-select:all}
+#toast{position:fixed;bottom:28px;left:50%;transform:translate(-50%,80px);background:#2d303af2;border:1px solid var(--r);border-radius:16px;padding:10px 20px;transition:.3s;opacity:0}#toast.on{transform:translate(-50%,0);opacity:1}
+@media(max-width:820px){.wrap{grid-template-columns:1fr}nav{position:static;grid-auto-flow:column;overflow:auto;white-space:nowrap}nav b{display:none}}
+@media(prefers-reduced-motion:reduce){*{transition:none!important;scroll-behavior:auto!important}}
+</style><div class="wrap"><nav id="nav"><b>Aries</b></nav><main id="main"></main></div><div id="toast" role="status"></div><script>
+// Everything shown here goes through textContent: titles and names come from websites.
+let port = null, tries = 0;
+const main = document.getElementById("main"), nav = document.getElementById("nav");
+const send = (c, more = {}) => port.postMessage(JSON.stringify({ c, ...more }));
+const el = (tag, props = {}, ...kids) => {
+  const e = document.createElement(tag);
+  for (const [k, v] of Object.entries(props)) k.startsWith("on") ? e.addEventListener(k.slice(2), v) : k in e ? (e[k] = v) : e.setAttribute(k, v);
+  e.append(...kids.filter((k) => k != null)); return e;
+};
+let S = null, find = "", shown = {}, editing = null, hfind = "";
+const btn = (t, f, cls = "") => el("button", { onclick: f, className: cls }, t);
+const row = (title, note, ...ctl) => el("div", { className: "row" }, el("div", {}, el("div", { className: "cut" }, title), note ? el("small", { className: "cut" }, note) : null), ...ctl);
+const toggle = (k, title, note) => row(title, note, el("input", { type: "checkbox", checked: S.cfg[k], ariaLabel: title, onchange: (e) => send("set", { k, v: String(e.target.checked) }) }));
+const choose = (k, title, note, opts) => { const s = el("select", { ariaLabel: title, onchange: (e) => send("set", { k, v: e.target.value }) }, ...opts.map(([v, t]) => el("option", { value: v }, t)));
+  const cur = String(S.cfg[k]); if (!opts.some((o) => String(o[0]) === cur)) s.append(el("option", { value: cur }, cur)); s.value = cur; return row(title, note, s); };
+const sure = (q, f) => () => { if (confirm(q)) f(); };
+
+const sections = {
+  google: ["Tài khoản Google", () => [
+    el("p", {}, "Mở trang quản lý của Google ngay trong Aries. Google đồng bộ mật khẩu chỉ với Chrome, nên để Aries điền giúp thì cần nhập mật khẩu sang mục bên dưới."),
+    row("Tài khoản của bạn", "Hồ sơ, bảo mật, thiết bị", btn("Mở", () => send("open", { url: "https://myaccount.google.com/" }))),
+    row("Mật khẩu lưu trên Google", "Xem, hoặc xuất ra file CSV trong phần Cài đặt của trang đó", btn("Mở", () => send("open", { url: "https://passwords.google.com/" }))),
+    row("Ứng dụng đã liên kết", "Những trang bạn đăng nhập bằng Google", btn("Mở", () => send("open", { url: "https://myaccount.google.com/connections" })))]],
+  brave: ["Chuyển từ Brave", () => [
+    row("Dấu trang và lịch sử", "Aries đọc trực tiếp từ Brave trên máy này, không cần đóng Brave", btn("Kéo qua", () => send("brave"), "main")),
+    row("Mật khẩu", "Kéo tất cả trong một lần: trong Brave mở địa chỉ bên dưới, chọn xuất mật khẩu (Export passwords), lưu file rồi bấm Nhập", btn("Nhập", () => send("pw_import"), "main")),
+    el("p", {}, el("code", {}, "brave://password-manager/settings")),
+    el("p", {}, "Đăng nhập đang mở (cookie) không chuyển được, nên lần đầu vào mỗi trang bạn cần đăng nhập lại; Aries sẽ điền sẵn giúp.")]],
+  passwords: ["Mật khẩu", () => {
+    const list = S.logins.filter((l) => (l.site + " " + l.user).toLowerCase().includes(find.toLowerCase()));
+    const f = editing && el("form", { className: "bar", onsubmit: (e) => { e.preventDefault(); const d = new FormData(f); send("pw_save", { id: editing.id ?? 0, site: d.get("site"), user: d.get("user"), pass: d.get("pass") }); } },
+      el("input", { name: "site", placeholder: "https://trang-web", value: editing.site ?? "", required: true, readOnly: !!editing.id }), el("input", { name: "user", placeholder: "Tên đăng nhập", value: editing.user ?? "" }),
+      el("input", { name: "pass", type: "password", autocomplete: "new-password", placeholder: editing.id ? "Mật khẩu mới" : "Mật khẩu", required: true }), el("button", { className: "main" }, "Lưu"), btn("Huỷ", (e) => { e.preventDefault(); editing = null; draw(); }));
+    return [el("p", {}, `${S.logins.length} tài khoản, mã hoá bằng tài khoản Windows của bạn trên máy này. Ở trang đăng nhập, bấm nút chìa khoá hoặc Ctrl+Shift+L để điền.`),
+      el("div", { className: "bar" }, el("input", { id: "find", type: "search", placeholder: "Tìm trang hoặc tên đăng nhập", value: find, oninput: (e) => { find = e.target.value; draw("find"); } }),
+        btn("Nhập từ CSV", () => send("pw_import"), "main"), btn("Thêm", () => { editing = {}; draw(); })), f,
+      el("div", { className: "list" }, ...(list.length ? list.map((l) => row(l.site.replace(/^https?:\/\/(www\.)?/, ""), (l.user || "(không có tên)") + (l.site.startsWith("http:") ? " · http" : ""),
+        shown[l.id] != null ? el("code", {}, shown[l.id]) : null,
+        btn(shown[l.id] != null ? "Ẩn" : "Xem", () => { if (shown[l.id] != null) { delete shown[l.id]; draw(); } else send("pw_reveal", { id: l.id }); }, "ico"), btn("Chép", () => send("pw_copy", { id: l.id }), "ico"),
+        btn("Sửa", () => { editing = l; draw(); }, "ico"), btn("Xoá", sure(`Xoá mật khẩu của ${l.user} ở ${l.site}?`, () => send("pw_delete", { id: l.id })), "ico bad"))) : [el("div", { className: "none" }, find ? "Không tìm thấy." : "Chưa có mật khẩu nào.")])),
+      toggle("offer", "Hỏi lưu mật khẩu", "Khi bạn đăng nhập một trang mới"), toggle("autofill", "Tự điền khi mở trang", "Chỉ khi trang có đúng một tài khoản. Tắt thì an toàn hơn: Aries chỉ điền lúc bạn bấm")]; }],
+  shield: ["Chặn quảng cáo", () => [el("p", {}, `Cậu & tớ đã cùng chặn ${S.total.toLocaleString("vi")} quảng cáo và trình theo dõi.`),
+    row("Bộ lọc", S.filters, btn(S.updating ? "Đang cập nhật…" : "Cập nhật", () => send("filters"))),
+    ...S.allow.map((h) => row(h, "Đang tắt chặn ở trang này", btn("Bật lại", () => send("allow_del", { v: h }))))]],
+  search: ["Tìm kiếm", () => [choose("engine", "Công cụ tìm kiếm", "Dùng cho thanh địa chỉ", [["google", "Google"], ["duckduckgo", "DuckDuckGo"], ["bing", "Bing"], ["coccoc", "Cốc Cốc"]]),
+    toggle("suggest", "Gợi ý khi gõ", "Chữ đang gõ được gửi tới Google để lấy gợi ý. Tắt thì chỉ gợi ý từ lịch sử và dấu trang")]],
+  start: ["Khởi động", () => [toggle("restore", "Mở lại các tab lần trước", "Tab cũ nằm ngủ cho tới khi bạn bấm vào"),
+    ...(S.installed ? [row("Trình duyệt mặc định", "Mở trang chọn của Windows, rồi đặt Aries làm mặc định", btn("Chọn", () => send("default"), "main")),
+      row("Aries trong Windows", "Đang có trong Start và danh sách ứng dụng. Gỡ thì mật khẩu và dấu trang vẫn còn", btn("Gỡ", sure("Gỡ Aries khỏi Start và danh sách ứng dụng?", () => send("uninstall")), "bad"))]
+      : [row("Đưa Aries vào Windows", "Để có trong Start, danh sách ứng dụng và chọn làm trình duyệt mặc định được", btn("Cài", () => send("install"), "main"))])]],
+  speed: ["Hiệu năng", () => [el("p", {}, S.memory),
+    choose("sleep", "Cho tab nền ngủ sau", "Tab ngủ không dùng CPU và không báo tin nhắn", [[15, "15 giây"], [45, "45 giây"], [120, "2 phút"], [600, "10 phút"], [0, "Không bao giờ"]]),
+    choose("discard", "Đóng tiến trình tab nền sau", "Trả lại RAM; tab tải lại khi mở", [[5, "5 phút"], [10, "10 phút"], [30, "30 phút"], [120, "2 giờ"], [0, "Không bao giờ"]]),
+    choose("ram", "Giới hạn RAM", "Vượt mức này thì Aries đóng dần tab nền không đụng tới hơn 1 phút. Tab đang mở, đang phát nhạc hoặc đang gõ dở không bị đụng", [[800, "800 MB"], [1200, "1,2 GB"], [2000, "2 GB"], [3000, "3 GB"], [0, "Không giới hạn"]]),
+    choose("live", "Số tab chạy cùng lúc", "Vượt quá thì tab lâu không dùng bị đóng tiến trình", [[2, "2"], [4, "4"], [8, "8"], [15, "15"], [50, "50"]])]],
+  private: ["Ẩn danh", () => [el("p", {}, "Ctrl+Shift+N mở cửa sổ ẩn danh. Đóng cửa sổ là lịch sử, cookie và đăng nhập trong đó mất hết."),
+    choose("private", "Khi mở cửa sổ ẩn danh", "Tor giấu IP miễn phí nhưng chậm hơn. Mạng công ty có thể chặn hoặc không cho dùng Tor", [["ask", "Hỏi mỗi lần"], ["tor", "Luôn giấu IP qua Tor"], ["proxy", "Luôn qua proxy của bạn"], ["direct", "Không giấu IP"]]),
+    row("Proxy của bạn", "Nếu dịch vụ VPN bạn dùng có cho địa chỉ proxy. Ví dụ socks5://127.0.0.1:1080", el("input", { ariaLabel: "Proxy", placeholder: "socks5://địa-chỉ:cổng", value: S.cfg.proxy, onchange: (e) => send("set", { k: "proxy", v: e.target.value.trim() }) }))]],
+  look: ["Giao diện", () => [toggle("drops", "Hai giọt chuyển động", "Tắt để trang bắt đầu không tốn CPU"),
+    choose("scheme", "Màu của trang web", "Với những trang có hỗ trợ", [["auto", "Theo Windows"], ["dark", "Tối"], ["light", "Sáng"]])]],
+  downloads: ["Tải xuống", () => [row("Thư mục lưu", S.cfg.downloads || "Thư mục Downloads của Windows", btn("Đổi", () => send("folder")), S.cfg.downloads ? btn("Mặc định", () => send("set", { k: "downloads", v: "" })) : null)]],
+  bookmarks: ["Dấu trang", () => [el("div", { className: "list" }, ...(S.marks.length ? S.marks.map(([t, u]) => row(t, u, btn("Mở", () => send("open", { url: u }), "ico"), btn("Xoá", () => send("mark_del", { v: u }), "ico bad"))) : [el("div", { className: "none" }, "Bấm Ctrl+D ở trang muốn lưu.")]))]],
+  history: ["Lịch sử", () => { const h = S.history.filter((u) => u.toLowerCase().includes(hfind.toLowerCase())).slice(0, 200);
+    return [el("div", { className: "bar" }, el("input", { id: "hfind", type: "search", placeholder: "Tìm trong lịch sử", value: hfind, oninput: (e) => { hfind = e.target.value; draw("hfind"); } }), btn("Xoá tất cả", sure("Xoá toàn bộ lịch sử?", () => send("hist_clear")), "bad")),
+      el("div", { className: "list" }, ...(h.length ? h.map((u) => row(u.replace(/^https?:\/\//, ""), "", btn("Mở", () => send("open", { url: u }), "ico"), btn("Xoá", () => send("hist_del", { v: u }), "ico bad"))) : [el("div", { className: "none" }, "Trống.")]))]; }],
+  data: ["Dữ liệu duyệt web", () => [row("Bộ nhớ đệm", "Ảnh và file tạm. Không bị đăng xuất", btn("Xoá", () => send("clear", { v: "cache" }))),
+    row("Cookie và dữ liệu trang", "Bạn sẽ bị đăng xuất khỏi mọi trang. Mật khẩu đã lưu không mất", btn("Xoá", sure("Đăng xuất khỏi mọi trang web?", () => send("clear", { v: "site" })), "bad"))]],
+  about: ["Giới thiệu", () => [toggle("update", "Tự cập nhật Aries", "Lấy bản mới từ GitHub mỗi vài giờ, dùng từ lần mở kế tiếp"),
+    row(S.fresh ? `Bản ${S.fresh} đã sẵn sàng` : "Bản mới", S.fresh ? "Mở lại Aries để dùng" : S.checking ? "Đang kiểm tra…" : S.updateNote || "Chưa kiểm tra", S.fresh ? btn("Mở lại", () => send("relaunch"), "main") : S.checking ? null : btn("Kiểm tra", () => send("check"))),
+    row("Aries", `Phiên bản ${S.version} · WebView2 ${S.engine}`), el("p", {}, "Sừng Bạch Dương của cậu, tia sáng của tớ.")]],
+};
+for (const [id, [name]] of Object.entries(sections)) nav.append(el("a", { href: "#" + id, id: "n-" + id }, name));
+function draw(focus) {
+  const y = scrollY, scrolls = [...document.querySelectorAll(".list")].map((l) => l.scrollTop), caret = focus && document.getElementById(focus).selectionStart;
+  main.replaceChildren(...Object.entries(sections).map(([id, [name, body]]) => el("section", { id }, el("h2", {}, name), ...body().filter(Boolean))));
+  document.querySelectorAll(".list").forEach((l, i) => (l.scrollTop = focus ? 0 : scrolls[i] ?? 0));
+  scrollTo({ top: y, behavior: "instant" });
+  if (focus) { const f = document.getElementById(focus); f.focus(); f.setSelectionRange(caret, caret); }
+}
+const mark = () => { for (const a of nav.querySelectorAll("a")) a.classList.toggle("on", a.hash === location.hash); };
+addEventListener("hashchange", mark);
+let gone;
+const hear = ({ data }) => {
+  const m = JSON.parse(data);
+  if (m.toast) { const t = document.getElementById("toast"); t.textContent = m.toast; t.className = "on"; clearTimeout(gone); gone = setTimeout(() => (t.className = ""), 3500); }
+  if (m.reveal) { shown[m.reveal.id] = m.reveal.pass; setTimeout(() => { delete shown[m.reveal.id]; draw(); }, 30000); draw(); }
+  if (m.saved) editing = null;
+  if (m.state) { const first = !S; S = m.state; draw(); if (first) { mark(); document.getElementById(location.hash.slice(1))?.scrollIntoView({ behavior: "instant" }); } }
+};
+document.addEventListener("visibilitychange", () => { if (document.hidden) { shown = {}; if (S) draw(); } else if (port) send("state"); });
+// In a new tab the message port can appear a moment after this script runs.
+(function connect() {
+  port = (window.chrome && chrome.webview) || null;
+  if (!port) { tries++; setTimeout(connect, 20); return; }
+  port.addEventListener("message", hear);
+  send("state");
+})();
+</script></html>
