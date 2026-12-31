@@ -68,6 +68,12 @@ const sections = {
   shield: ["Chặn quảng cáo", () => [el("p", {}, `Cậu & tớ đã cùng chặn ${S.total.toLocaleString("vi")} quảng cáo và trình theo dõi.`),
     row("Bộ lọc", S.filters, btn(S.updating ? "Đang cập nhật…" : "Cập nhật", () => send("filters"))),
     ...S.allow.map((h) => row(h, "Đang tắt chặn ở trang này", btn("Bật lại", () => send("allow_del", { v: h }))))]],
+  extensions: ["Extension", () => [el("p", {}, "Chọn thư mục có file manifest.json, kể cả extension cậu tự viết. Aries dùng thẳng thư mục đó, nên sửa code xong chỉ cần bấm Nạp lại."),
+    row("Thêm extension", "Chỉ thêm extension cậu tin: nó đọc được những trang mà nó xin quyền", btn("Chọn thư mục", () => send("ext_add"), "main")),
+    el("div", { className: "list" }, ...(S.exts.length ? S.exts.map((e) => row(e.name, e.blind ? "Popup chưa đọc được trang: thêm \"host_permissions\": [\"https://trang-can-dung/*\"] vào manifest.json rồi Nạp lại" : e.path,
+      e.popup && e.on ? btn("Mở", () => send("ext_popup", { v: e.id }), "ico") : null, e.options && e.on ? btn("Tuỳ chọn", () => send("ext_options", { v: e.id }), "ico") : null,
+      btn("Nạp lại", () => send("ext_reload", { v: e.id }), "ico"), btn("Gỡ", sure(`Gỡ ${e.name}? Thư mục gốc vẫn còn.`, () => send("ext_del", { v: e.id })), "ico bad"),
+      el("input", { type: "checkbox", checked: e.on, ariaLabel: e.name, onchange: (x) => send(x.target.checked ? "ext_on" : "ext_off", { v: e.id }) }))) : [el("div", { className: "none" }, "Chưa có extension nào.")]))]],
   permissions: ["Quyền của trang web", () => [
     el("p", {}, "Trang web phải hỏi trước khi dùng những thứ này. Tắt một mục thì trang mới không được hỏi nữa; trang đã cho phép ở dưới vẫn dùng được."),
     ...S.kinds.map(([k, name]) => toggle(k, name, { camera: "Gọi video, quét mã", mic: "Gọi thoại, ghi âm", notify: "Tin nhắn, lịch hẹn. Chỉ báo khi tab đang mở", location: "Bản đồ, giao hàng", clipboard: "Trang đọc thứ bạn vừa sao chép" }[k])),

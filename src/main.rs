@@ -10,6 +10,7 @@ mod glass;
 mod install;
 mod perm;
 mod pop;
+mod ext;
 mod shield;
 mod tor;
 mod update;
@@ -64,6 +65,8 @@ const WM_NEWER: u32 = WM_APP + 11;
 const WM_UPDATED: u32 = WM_APP + 12;
 /// Between two looks for a new version.
 const UPDATE_EVERY: Duration = Duration::from_secs(4 * 3600);
+/// At most this often, so that being offline does not mean trying all the time.
+const FILTERS_EVERY: Duration = Duration::from_secs(30 * 60);
 const EDIT_ID: usize = 10;
 const EM_SETSEL_: u32 = 0x00B1;
 
@@ -125,7 +128,9 @@ const C_ALLOW: usize = 37;
 const C_ONCE: usize = 38;
 const C_BLOCK: usize = 39;
 const C_PERMS: usize = 40;
+const C_EXTS: usize = 41;
 const C_TAB: usize = 100; // 101..=109
+const C_EXT: usize = 500;
 const C_MARK: usize = 1000;
 
 struct Tab {
@@ -225,6 +230,7 @@ struct App {
     next_id: usize,
     shield: Shield,
     updating: bool,
+    filters_tried: Instant,
     dir: PathBuf,
     closed: Vec<String>,
     history: Vec<String>,
@@ -253,6 +259,8 @@ struct App {
     last_frame: Option<Instant>,
     cfg: cfg::Cfg,
     vault: vault::Vault,
+    exts: Vec<ext::Ext>,
+    asked_exts: bool,
     unlocked: Option<Instant>,
     /// (settings tab, login, copy instead of show) waiting for the owner check.
     secret: Option<(usize, u32, bool)>,
@@ -1263,6 +1271,10 @@ fn attach(id: usize, ctl: ICoreWebView2Controller) -> Res {
             let _ = ctl.MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC);
         }
     }
+    // The menu lists the extensions, so it needs them before settings are ever opened.
+    if !app(|a| a.private || std::mem::replace(&mut a.asked_exts, true)) {
+        ext::refresh(None);
+    }
     redraw();
     Ok(())
 }
@@ -1510,14 +1522,19 @@ fn on_request(id: usize, args: &ICoreWebView2WebResourceRequestedEventArgs) -> R
             }
             v
         });
+        let page = tab(id, |t| t.url.clone()).unwrap_or_default();
         let (status, reason, mime, body) = match verdict {
             Verdict::Allow => return Ok(()),
-            Verdict::Block => (403, w!("Blocked"), "text/plain".to_string(), vec![]),
+            // A site that sends statistics to itself would read a refusal as "ads are blocked here".
+            Verdict::Block if matches!(kind, "xmlhttprequest" | "ping" | "image") && shield::same_site(&url, &page) => (204, w!("No Content"), String::new(), vec![]),
+            Verdict::Block => (403, w!("Blocked"), String::new(), vec![]),
             Verdict::Replace(mime, body) => (200, w!("OK"), mime, body),
         };
         let Some(env) = app(|a| a.env.clone()) else { return Ok(()) };
         let stream = if body.is_empty() { None } else { SHCreateMemStream(Some(&body)) };
-        let headers = HSTRING::from(format!("Content-Type: {mime}\r\nAccess-Control-Allow-Origin: *"));
+        // Without the header a request to another site fails like one that never got through, which
+        // is what uBlock's rules expect; with it, the page could read our 403.
+        let headers = if mime.is_empty() { HSTRING::new() } else { HSTRING::from(format!("Content-Type: {mime}\r\nAccess-Control-Allow-Origin: *")) };
         args.SetResponse(&env.CreateWebResourceResponse(stream.as_ref(), status, reason, &headers)?)?;
         if active() == id {
             redraw();
@@ -1551,7 +1568,7 @@ fn on_nav_start(id: usize, wv: &ICoreWebView2, url: String) -> Res {
 }
 
 fn full_host(url: &str) -> &str {
-    let rest = if url.starts_with("http") && !url.starts_with("https://aries.internal/") { url.split_once("://").map_or("", |(_, r)| r) } else { "" };
+    let rest = if (url.starts_with("http") || url.starts_with(ext::SCHEME)) && !url.starts_with("https://aries.internal/") { url.split_once("://").map_or("", |(_, r)| r) } else { "" };
     &rest[..rest.find(['/', '?', '#', ':']).unwrap_or(rest.len())]
 }
 
@@ -1560,7 +1577,11 @@ fn register_script(id: usize, wv: &ICoreWebView2, url: &str, then: Box<dyn FnOnc
     let host = full_host(url).to_string();
     let Some((gen, old, js)) = app(|a| {
         let t = a.tabs.iter_mut().find(|t| t.id == id)?;
-        let (js, exceptions) = if host.is_empty() { Default::default() } else { a.shield.page_script(url) };
+        let (js, exceptions) = match () {
+            _ if host.is_empty() => Default::default(),
+            _ if url.starts_with(ext::SCHEME) => (include_str!("popup.js").to_string(), HashSet::new()),
+            _ => a.shield.page_script(url),
+        };
         t.nav_gen += 1;
         t.exceptions = exceptions;
         t.script_host = host;
@@ -1761,6 +1782,10 @@ fn maintain(force: bool) {
     // Not in the first seconds, which belong to the user's first page.
     if cfg.update && app(|a| a.born.elapsed().as_secs() > 15 && a.checked.is_none_or(|t| t.elapsed() > UPDATE_EVERY)) {
         check_update();
+    }
+    // Rules go stale while the window stays open for days, too.
+    if app(|a| !a.private && !a.updating && a.filters_tried.elapsed() > FILTERS_EVERY && shield::is_stale(&a.dir.join("filters"))) {
+        update_filters();
     }
     gpu_watchdog();
     save_session();
@@ -2166,6 +2191,7 @@ fn refresh_settings(toast: Option<&str>) {
             "kinds": perm::KINDS.map(|k| (k.0, k.2)),
             "perms": a.grants.iter().map(|g| (&g.site, perm::KINDS[g.kind].0, g.allow)).collect::<Vec<_>>(),
             "cookiesNow": a.cookies,
+            "exts": a.exts.iter().map(|e| serde_json::json!({"id": e.id, "name": e.name, "on": e.on, "path": e.path, "popup": !e.popup.is_empty(), "blind": e.blind, "options": !e.options.is_empty()})).collect::<Vec<_>>(),
             "total": a.total,
             "updating": a.updating,
             "filters": shield::age_text(&a.dir.join("filters")),
@@ -2291,6 +2317,16 @@ fn on_internal(id: usize, text: &str) {
         "filters" => {
             update_filters();
             None
+        }
+        "ext_add" => return ext::choose(),
+        c @ ("ext_on" | "ext_off" | "ext_del") => return ext::change(s("v"), (c != "ext_del").then_some(c == "ext_on")),
+        c @ ("ext_reload" | "ext_popup" | "ext_options") => {
+            let found = app(|a| a.exts.iter().find(|e| e.id == s("v")).map(|e| (e.path.clone(), if c == "ext_popup" { e.popup.clone() } else { e.options.clone() })));
+            let Some((path, page)) = found else { return };
+            if c == "ext_reload" {
+                return ext::add(std::path::Path::new(&path));
+            }
+            return open_tab(&format!("{}{}/{page}", ext::SCHEME, s("v")));
         }
         "folder" => {
             if let Some(dir) = pick_path(true) {
@@ -2896,7 +2932,7 @@ fn step_tab(by: isize) {
 fn command(cmd: usize) {
     let id = active();
     let wv = view(id).map(|v| v.1);
-    if app(|a| a.private) && matches!(cmd, C_SETTINGS | C_PASSWORDS | C_HISTORY | C_BOOKMARK | C_BOOKMARKS | C_CLEAR_DATA | C_CLEAR_HISTORY | C_PERMS) {
+    if app(|a| a.private) && matches!(cmd, C_SETTINGS | C_PASSWORDS | C_HISTORY | C_BOOKMARK | C_BOOKMARKS | C_CLEAR_DATA | C_CLEAR_HISTORY | C_PERMS | C_EXTS) {
         return; // these belong to the normal window
     }
     unsafe {
@@ -3012,6 +3048,7 @@ fn command(cmd: usize) {
             C_BOOKMARKS => open_settings("bookmarks"),
             C_CLEAR_DATA => open_settings("data"),
             C_PERMS => open_settings("permissions"),
+            C_EXTS => open_settings("extensions"),
             C_ALLOW => perm::answer(perm::Answer::Allow),
             C_ONCE => perm::answer(perm::Answer::Once),
             C_BLOCK => perm::answer(perm::Answer::Block),
@@ -3030,6 +3067,11 @@ fn command(cmd: usize) {
             _ if cmd >= C_MARK => {
                 if let Some(url) = app(|a| a.marks.get(cmd - C_MARK).map(|m| m.1.clone())) {
                     if tab(id, |t| t.url.is_empty()) == Some(true) { go(&url) } else { open_tab(&url) }
+                }
+            }
+            _ if cmd >= C_EXT => {
+                if let Some(url) = app(|a| a.exts.get(cmd - C_EXT).map(|e| format!("{}{}/{}", ext::SCHEME, e.id, e.page()))) {
+                    open_tab(&url);
                 }
             }
             _ if cmd > C_TAB => {
@@ -3173,7 +3215,10 @@ fn check_update() {
 }
 
 fn update_filters() {
-    let (busy, hwnd) = app(|a| (std::mem::replace(&mut a.updating, true), a.hwnd.0 as isize));
+    let (busy, hwnd) = app(|a| {
+        a.filters_tried = Instant::now();
+        (std::mem::replace(&mut a.updating, true), a.hwnd.0 as isize)
+    });
     if busy {
         return;
     }
@@ -3273,6 +3318,7 @@ fn start_engine() -> Res {
     let options = CoreWebView2EnvironmentOptions::default();
     unsafe {
         options.set_additional_browser_arguments(engine_args(private, &route, &cookies));
+        options.set_are_browser_extensions_enabled(!private);
         options.set_enable_tracking_prevention(false); // the shield does this job
         let options: ICoreWebView2EnvironmentOptions = options.into();
         let done = CreateCoreWebView2EnvironmentCompletedHandler::create(Box::new(|err, env| {
@@ -3726,6 +3772,7 @@ fn run() -> Res {
             next_id: 1,
             shield: Shield::default(),
             updating: false,
+            filters_tried: Instant::now(),
             dir,
             closed: vec![],
             history: vec![],
@@ -3752,6 +3799,8 @@ fn run() -> Res {
             last_frame: None,
             cfg: cfg::Cfg::default(),
             vault: vault::Vault::default(),
+            exts: vec![],
+            asked_exts: false,
             unlocked: None,
             secret: None,
             sugs: vec![],

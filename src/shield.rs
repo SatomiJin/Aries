@@ -20,7 +20,11 @@ const LISTS: &[(&str, &str, bool)] = &[
 /// uBlock's scriptlets and redirect stand-ins, made by tools/build-resources.mjs.
 const RESOURCES: &[u8] = include_bytes!("../assets/ubo-resources.json");
 const TRUSTED: u8 = 1;
-const MAX_AGE: Duration = Duration::from_secs(3 * 24 * 3600);
+/// YouTube changes its ads almost daily and uBlock answers within hours, so old rules get noticed.
+const MAX_AGE: Duration = Duration::from_secs(8 * 3600);
+/// The number goes up when rules are read differently, so that lists already here are read again.
+const ENGINE: &str = "engine2.dat";
+const OLD_ENGINE: &str = "engine.dat";
 
 /// Prelude that uBlock scriptlets expect (same shape Brave provides).
 const SCRIPTLET_PRELUDE: &str = r#"const scriptletGlobals=(()=>{const f=["has","get","set"];return new Proxy(new Map(),{get(t,p){return f.includes(p)?Map.prototype[p].bind(t):t.get(p)},set(t,p,v){if(!f.includes(p))t.set(p,v);return true}})})();let deAmpEnabled=false;"#;
@@ -54,9 +58,15 @@ pub fn host_of(url: &str) -> &str {
     host.strip_prefix("www.").unwrap_or(host)
 }
 
+/// Whether both belong to one site, such as www.youtube.com and m.youtube.com.
+pub fn same_site(a: &str, b: &str) -> bool {
+    let site = |u| psl::domain_str(host_of(u)).map(str::to_string);
+    site(a).is_some_and(|s| site(b) == Some(s))
+}
+
 impl Shield {
     pub fn load(&mut self, dir: &Path) -> bool {
-        let Ok(bytes) = fs::read(dir.join("engine.dat")) else { return false };
+        let Ok(bytes) = fs::read(dir.join(ENGINE)).or_else(|_| fs::read(dir.join(OLD_ENGINE))) else { return false };
         let mut engine = Engine::default();
         if engine.deserialize(&bytes).is_err() {
             return false;
@@ -97,6 +107,7 @@ impl Shield {
     pub fn page_script(&self, url: &str) -> (String, HashSet<String>) {
         let mut css = String::new();
         let (mut scripts, mut exceptions, mut generic) = (String::new(), HashSet::new(), false);
+        let mut rules = vec![];
         if let (true, Some(engine)) = (self.active_on(url), &self.engine) {
             let r = engine.url_cosmetic_resources(url);
             for s in &r.hide_selectors {
@@ -104,9 +115,10 @@ impl Shield {
                 css.push_str("{display:none!important}\n");
             }
             for p in &r.procedural_actions {
-                let rule = serde_json::from_str::<ProceduralOrActionFilter>(p).ok();
-                if let Some((sel, style)) = rule.and_then(|f| f.as_css()) {
-                    css.push_str(&format!("{sel}{{{style}}}\n"));
+                let Ok(rule) = serde_json::from_str::<ProceduralOrActionFilter>(p) else { continue };
+                match rule.as_css() {
+                    Some((sel, style)) => css.push_str(&format!("{sel}{{{style}}}\n")),
+                    None => rules.push(rule), // needs a look at the text or the parents: page.js does it
                 }
             }
             if !r.injected_script.is_empty() {
@@ -120,6 +132,7 @@ impl Shield {
         let js = PAGE_JS
             .replace("$HOST", &serde_json::to_string(host).unwrap_or_default())
             .replace("$GENERIC", if generic { "true" } else { "false" })
+            .replace("$RULES", &serde_json::to_string(&rules).unwrap_or_default())
             .replace("$CSS", &serde_json::to_string(&css).unwrap_or_default())
             .replace("/*$SCRIPTLETS*/", &scripts);
         (js, exceptions)
@@ -145,18 +158,70 @@ fn parse_data_url(url: &str) -> Option<(String, Vec<u8>)> {
 }
 
 pub fn is_stale(dir: &Path) -> bool {
-    let age = fs::metadata(dir.join("engine.dat")).and_then(|m| m.modified()).ok();
+    let age = fs::metadata(dir.join(ENGINE)).and_then(|m| m.modified()).ok();
     age.and_then(|t| t.elapsed().ok()).is_none_or(|e| e > MAX_AGE)
 }
 
 pub fn age_text(dir: &Path) -> String {
-    let age = fs::metadata(dir.join("engine.dat")).and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok());
+    let age = fs::metadata(dir.join(ENGINE)).and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok());
     match age.map(|a| a.as_secs() / 3600) {
         None => "Chưa tải xong".into(),
         Some(0) => "Vừa cập nhật".into(),
         Some(h) if h < 48 => format!("Cập nhật {h} giờ trước"),
         Some(h) => format!("Cập nhật {} ngày trước", h / 24),
     }
+}
+
+/// Whether an `!#if` condition of a uBlock list holds here: Chromium, without the abilities that
+/// only Firefox gives to extensions. A name we do not know counts as absent.
+fn holds(cond: &str) -> bool {
+    let cond = cond.trim();
+    // Outside parentheses, `||` binds loosest.
+    for op in ["||", "&&"] {
+        let mut depth = 0;
+        for (i, c) in cond.char_indices() {
+            match c {
+                '(' => depth += 1,
+                ')' => depth -= 1,
+                _ if depth == 0 && cond[i..].starts_with(op) => {
+                    let (a, b) = (holds(&cond[..i]), holds(&cond[i + 2..]));
+                    return if op == "||" { a || b } else { a && b };
+                }
+                _ => {}
+            }
+        }
+    }
+    if let Some(rest) = cond.strip_prefix('!') {
+        return !holds(rest);
+    }
+    if let Some(inner) = cond.strip_prefix('(').and_then(|c| c.strip_suffix(')')) {
+        return holds(inner);
+    }
+    ["ext_ublock", "env_chromium", "cap_user_stylesheet", "true"].contains(&cond)
+}
+
+/// Leave out what the list means for other browsers. The `adblock` engine reads `!#if` as a plain
+/// comment, and so would run the rules of every branch at once.
+fn for_this_browser(list: &str) -> String {
+    let mut out = String::with_capacity(list.len());
+    // For each open `!#if`: whether the lines around it count, and whether its own do.
+    let mut open: Vec<(bool, bool)> = vec![];
+    for line in list.lines() {
+        let on = open.last().is_none_or(|o| o.0 && o.1);
+        if let Some(cond) = line.strip_prefix("!#if ") {
+            open.push((on, holds(cond)));
+        } else if line.starts_with("!#else") {
+            if let Some(o) = open.last_mut() {
+                o.1 = !o.1;
+            }
+        } else if line.starts_with("!#endif") {
+            open.pop();
+        } else if on {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    out
 }
 
 /// HTTPS client that trusts what Windows trusts.
@@ -208,7 +273,7 @@ pub fn update(dir: &Path) -> Result<(), Box<dyn Error>> {
     for (trusted, text) in texts {
         if let Ok(Ok(text)) = text {
             let permissions = PermissionMask::from_bits(if trusted { TRUSTED } else { 0 });
-            set.add_filter_list(text, ParseOptions { permissions, ..Default::default() });
+            set.add_filter_list(for_this_browser(&text), ParseOptions { permissions, ..Default::default() });
             loaded += 1;
         }
     }
@@ -216,7 +281,8 @@ pub fn update(dir: &Path) -> Result<(), Box<dyn Error>> {
         return Err("no filter list available".into());
     }
     let data = Engine::new_with_filter_set(set).serialize();
-    write_atomic(&dir.join("engine.dat"), &data)?;
+    write_atomic(&dir.join(ENGINE), &data)?;
+    let _ = fs::remove_file(dir.join(OLD_ENGINE));
     Ok(())
 }
 
@@ -236,6 +302,18 @@ mod tests {
         assert_eq!(host_of("http://u:p@x.vn:8080/"), "x.vn");
         assert_eq!(host_of("http://[::1]:3000/"), "[::1]");
         assert_eq!(host_of("about:blank"), "");
+        assert!(same_site("https://www.youtube.com/a", "https://m.youtube.com/") && !same_site("https://a.com.vn/", "https://b.com.vn/"));
+        assert!(!same_site("about:blank", "about:blank"));
+    }
+
+    #[test]
+    fn conditions_in_lists() {
+        assert!(holds("env_chromium") && holds("!cap_html_filtering") && holds("!env_mv3"));
+        assert!(!holds("env_firefox") && !holds("ext_ubol") && !holds("something_new"));
+        assert!(holds("env_firefox || env_chromium && !env_mobile") && !holds("(env_firefox || env_chromium) && env_mobile"));
+        assert!(holds("!(env_firefox || env_safari)"));
+        let list = "a\n!#if env_firefox\nb\n!#if env_chromium\nc\n!#else\nd\n!#endif\n!#else\ne\n!#if !env_mobile\nf\n!#endif\n!#endif\ng";
+        assert_eq!(for_this_browser(list), "a\ne\nf\ng\n");
     }
 
     /// Needs network: downloads the real lists into target/shield-test.
@@ -259,6 +337,12 @@ mod tests {
         let (fb, _) = s.page_script("https://www.facebook.com/");
         assert!(fb.contains("MarketplaceFeedAdStory"), "Facebook scriptlets missing");
         assert!(!fb.contains("$HOST") && fb.contains("\"www.facebook.com\""));
+
+        // Spotify: ads arrive as media files, songs through the player's own requests.
+        let spotify = |u: &str, k: &str| s.check(u, "https://open.spotify.com/", k, "GET");
+        assert!(matches!(spotify("https://audio-fa.scdn.co/audio/x", "media"), Verdict::Replace(m, b) if m == "video/mp4" && b.len() > 500));
+        assert!(matches!(spotify("https://audio-fa.scdn.co/audio/x", "xmlhttprequest"), Verdict::Allow));
+        assert!(matches!(spotify("https://spclient.wg.spotify.com/track-playback/v1/devices", "xmlhttprequest"), Verdict::Allow));
 
         s.allow.insert("vnexpress.net".into());
         assert!(!blocked(&s, "https://www.google-analytics.com/analytics.js", "script"));

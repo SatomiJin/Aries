@@ -13,6 +13,8 @@ Cần Windows 10/11 64-bit và WebView2 (Windows 11 có sẵn; Windows 10 thiế
 
 **Cập nhật:** Aries tự lấy bản mới sau vài giờ và dùng từ lần mở kế tiếp. Muốn có ngay thì vào **Cài đặt → Giới thiệu → Kiểm tra**. Bản trước được giữ lại thành `Aries.previous.exe`.
 
+**Extension:** vào **Cài đặt → Extension → Chọn thư mục** rồi trỏ tới thư mục có `manifest.json`. Aries chạy extension ngay tại thư mục đó, nên sửa code xong chỉ cần bấm **Nạp lại**.
+
 ## Phát hành bản mới
 
 ```powershell
@@ -28,6 +30,7 @@ Lệnh này tăng số phiên bản, commit mọi thay đổi, gắn tag và pus
 - `src/pop.rs`: menu kiểu kính, nút bật tắt quyền và cookie ở thanh địa chỉ, danh sách dấu trang, gợi ý tài khoản dưới ô đăng nhập
 - `src/shield.rs`: chặn quảng cáo
 - `src/page.js`: script chạy trong trang: ẩn quảng cáo, nhận ra ô đăng nhập
+- `src/ext.rs`, `src/popup.js`: extension nạp từ thư mục (thêm, bật tắt, nạp lại, gỡ); popup mở thành tab và được chỉ đúng trang bạn vừa xem
 - `src/perm.rs`: quyền của trang web (camera, micro, thông báo, vị trí, bộ nhớ tạm) và cookie
 - `src/vault.rs`: kho mật khẩu, mã hoá bằng DPAPI (chỉ mở được bằng tài khoản Windows này); nhập từ CSV
 - `src/brave.rs`: kéo dấu trang và lịch sử từ Brave (chỉ đọc, không đụng kho mật khẩu của Brave)

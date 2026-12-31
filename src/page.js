@@ -85,6 +85,43 @@
   addEventListener("DOMContentLoaded", ready, { once: true });
   setInterval(look, 1500);
 
+  // Rules plain CSS cannot say, such as "holds the text Sponsored" or "the parent of".
+  const rules = $RULES;
+  if (rules.length) {
+    const text = (s) => { const m = /^\/(.+)\/([a-z]*)$/s.exec(s); return m ? new RegExp(m[1], m[2]) : { test: (v) => v.includes(s) }; };
+    const pair = (s) => { const i = s.search(/[:=]/); return [s.slice(0, i).replace(/^"|"$/g, ""), text(s.slice(i + 1).trim().replace(/^"(.*)"$/s, "$1"))]; };
+    const style = (at) => (els, a) => { const [k, v] = pair(a); return els.filter((e) => v.test(getComputedStyle(e, at).getPropertyValue(k))); };
+    const steps = {
+      "css-selector": (els, a, first) => first ? [...document.querySelectorAll(a)] : els.flatMap((e) =>
+        /^\s*[+~]/.test(a) ? [...e.parentNode.querySelectorAll(`:scope > :nth-child(${[...e.parentNode.children].indexOf(e) + 1})${a}`)]
+        : /^[\s>]/.test(a) ? [...e.querySelectorAll(":scope" + a)] : e.matches(a) ? [e] : []),
+      "has-text": (els, a) => { const t = text(a); return els.filter((e) => t.test(e.textContent)); },
+      "matches-attr": (els, a) => { const [k, v] = pair(a); return els.filter((e) => e.hasAttribute(k) && v.test(e.getAttribute(k))); },
+      "matches-css": style(null), "matches-css-before": style("::before"), "matches-css-after": style("::after"),
+      "matches-path": (els, a) => text(a).test(location.pathname + location.search) ? els : [],
+      "min-text-length": (els, a) => els.filter((e) => e.textContent.length >= +a),
+      "upward": (els, a) => els.map((e) => { if (!/^\d+$/.test(a)) return e.parentElement && e.parentElement.closest(a); for (let n = +a; n-- && e;) e = e.parentElement; return e; }).filter(Boolean),
+      "xpath": (els, a, first) => (first ? [document] : els).flatMap((e) => { const r = document.evaluate(a, e, null, 7, null); return Array.from({ length: r.snapshotLength }, (_, i) => r.snapshotItem(i)).filter((n) => n.nodeType === 1); }),
+    };
+    const act = (e, { type, arg } = {}) => {
+      if (type === "remove") e.remove();
+      else if (type === "remove-attr") { if (e.hasAttribute(arg)) e.removeAttribute(arg); }
+      else if (type === "remove-class") { if (e.classList.contains(arg)) e.classList.remove(arg); }
+      else for (const d of (type === "style" ? arg : "display:none!important").split(";")) {
+        const i = d.indexOf(":"), v = d.slice(i + 1).replace(/!\s*important/, "").trim(), k = d.slice(0, i).trim();
+        if (i > 0 && e.style.getPropertyPriority(k) !== "important") e.style.setProperty(k, v, "important");
+      }
+    };
+    let due = 0;
+    const apply = () => {
+      due = 0;
+      for (const r of rules) try { r.selector.reduce((els, s, i) => steps[s.type](els, s.arg, !i), []).forEach((e) => act(e, r.action)); } catch (_) {}
+    };
+    const soon = () => { if (!due) due = setTimeout(apply, 250); };
+    new MutationObserver(soon).observe(document, { childList: true, subtree: true });
+    soon();
+  }
+
   const css = $CSS, generic = $GENERIC;
   if (!css && !generic) return;
   const base = new CSSStyleSheet(), extra = new CSSStyleSheet();

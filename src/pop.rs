@@ -25,6 +25,7 @@ impl Kind {
 
 /// Commands that only mean something inside a popup.
 const P_MARKS: usize = 900;
+const P_EXTS: usize = 899;
 const P_MENU: usize = 901;
 const P_MANAGE: usize = 902;
 const P_RESET: usize = 903;
@@ -467,6 +468,7 @@ pub fn menu() {
         if !a.private {
             v.push(item("\u{E8D7}", "Mật khẩu", "", C_PASSWORDS));
             v.push(item("\u{E713}", "Cài đặt", "Ctrl+,", C_SETTINGS)); // high enough to be seen on a small screen
+            v.push(item("\u{EA86}", "Extension", if a.exts.is_empty() { "" } else { "\u{203A}" }, if a.exts.is_empty() { C_EXTS } else { P_EXTS }));
         }
         if t.is_some_and(|t| t.wv.is_some()) {
             v.push(gap());
@@ -483,6 +485,20 @@ pub fn menu() {
         (a.buttons()[4].1, v)
     });
     show(Kind::Menu, 0, items, to_screen(corner), true, 0);
+}
+
+/// The installed extensions: a click opens the popup, or else the options page.
+fn exts() {
+    let (corner, items) = app(|a| {
+        let mut v = vec![item("\u{E72B}", "Quay lại", "", P_MENU), gap()];
+        for (i, e) in a.exts.iter().enumerate().take(P_EXTS - C_EXT) {
+            let name = e.name.chars().take(60).collect::<String>();
+            v.push(item("\u{EA86}", name, if e.on { "" } else { "đang tắt" }, if e.on && !e.page().is_empty() { C_EXT + i } else { C_EXTS }));
+        }
+        v.extend([gap(), item("\u{E713}", "Quản lý extension", "", C_EXTS)]);
+        (a.buttons()[4].1, v)
+    });
+    show(Kind::Marks, 0, items, to_screen(corner), true, 0);
 }
 
 fn marks() {
@@ -546,6 +562,7 @@ fn choose(i: usize) {
     close();
     match cmd {
         P_MARKS => marks(),
+        P_EXTS => exts(),
         P_MENU => menu(),
         P_MANAGE => open_settings("passwords"),
         _ if kind == Kind::Logins => {
