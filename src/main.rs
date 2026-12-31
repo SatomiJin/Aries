@@ -1533,7 +1533,7 @@ fn on_nav_start(id: usize, wv: &ICoreWebView2, url: String) -> Res {
         t.loading = true;
         t.dirty = false;
         t.blocked = 0;
-        t.page_js.clear();
+        // `page_js` stays: a redirect within the new host starts again before anything has loaded.
         t.logins = 0;
         t.script_host != full_host(&url)
     });
@@ -1969,8 +1969,8 @@ fn on_page_message(id: usize, wv: &ICoreWebView2, source: &str, msg: &str) -> Re
     if msg == "d" {
         tab(id, |t| t.dirty = true);
     } else if msg == "l" {
-        let found = app(|a| a.vault.for_page(source));
-        tab(id, |t| t.logins = found.len());
+        let (found, near) = app(|a| (a.vault.for_page(source), a.vault.nearby(source)));
+        tab(id, |t| t.logins = found.len() + near.len());
         if let ([only], true) = (&found[..], app(|a| a.cfg.autofill)) {
             fill(wv, only)?;
         }
@@ -2070,23 +2070,23 @@ fn fill(wv: &ICoreWebView2, e: &vault::Entry) -> Res {
 /// The page says a login field at `place` got the focus. It never learns what is offered.
 fn suggest_logins(id: usize, source: &str, place: &str) {
     let Ok([x, y, w, h]) = serde_json::from_str::<[i32; 4]>(place) else { return };
-    let (found, area, main) = app(|a| (a.vault.for_page(source), a.content(), a.hwnd));
+    let (found, near, area, main) = app(|a| (a.vault.for_page(source), a.vault.nearby(source), a.content(), a.hwnd));
     let busy = app(|a| a.active != id || a.minimized || a.focused || a.filled.is_some_and(|t| t.elapsed() < Duration::from_millis(600)) || a.pop.as_ref().is_some_and(|p| p.kind != pop::Kind::Logins));
-    if found.is_empty() || busy || unsafe { GetForegroundWindow() } != main {
+    if found.is_empty() && near.is_empty() || busy || unsafe { GetForegroundWindow() } != main {
         return;
     }
     let inside = |v: i32, max: i32| v.clamp(0, max.max(0));
     let left = area.left + inside(x, area.right - area.left);
     let top = area.top + inside(y, area.bottom - area.top);
     let field = RECT { left, top, right: (left + inside(w, 2000)).min(area.right), bottom: (top + inside(h, 200)).min(area.bottom) };
-    pop::logins(id, &found, field);
+    pop::logins(id, &found, &near, field);
 }
 
-/// Fill a login the user picked, as long as it still belongs to the page being shown.
+/// Fill a login the user picked, as long as it may still be offered on the page being shown.
 fn fill_entry(entry: u32) {
     let Some((ctl, wv)) = view(active()) else { return };
     let source = read_str(|p| unsafe { wv.Source(p) });
-    if let Some(e) = app(|a| a.vault.for_page(&source).into_iter().find(|e| e.id == entry)) {
+    if let Some(e) = app(|a| a.vault.for_page(&source).into_iter().chain(a.vault.nearby(&source)).find(|e| e.id == entry)) {
         app(|a| a.filled = Some(Instant::now()));
         unsafe {
             let _ = ctl.MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC);
@@ -2099,11 +2099,11 @@ fn fill_login() {
     let id = active();
     let Some((_, wv)) = view(id) else { return };
     let source = read_str(|p| unsafe { wv.Source(p) });
-    let (found, at) = app(|a| (a.vault.for_page(&source), a.pill().map_or(a.field(), |p| p.rect)));
-    match &found[..] {
-        [] => {}
-        [only] => fill_entry(only.id),
-        _ => pop::logins(id, &found, at),
+    let (found, near, at) = app(|a| (a.vault.for_page(&source), a.vault.nearby(&source), a.pill().map_or(a.field(), |p| p.rect)));
+    match (&found[..], &near[..]) {
+        ([], []) => {}
+        ([only], []) => fill_entry(only.id),
+        _ => pop::logins(id, &found, &near, at), // one from another site is always shown first
     }
 }
 

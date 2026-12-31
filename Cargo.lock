@@ -58,10 +58,11 @@ dependencies = [
 
 [[package]]
 name = "aries"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "adblock",
  "base64",
+ "psl",
  "serde",
  "serde_json",
  "sha2",

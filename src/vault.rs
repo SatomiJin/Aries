@@ -54,6 +54,29 @@ fn fits(saved: &str, page: &str) -> bool {
     }
 }
 
+/// The host without its port.
+fn host_of(site: &str) -> &str {
+    let host = site.split_once("://").map_or(site, |(_, h)| h);
+    host.rsplit_once(':').map_or(host, |(h, port)| if port.contains(']') { host } else { h })
+}
+
+/// The name someone registered ("a.com.vn" for "login.a.com.vn"). None for IP addresses,
+/// "localhost" and shared suffixes such as "github.io", where neighbours are strangers.
+fn owner(site: &str) -> Option<&str> {
+    let domain = psl::domain(host_of(site).as_bytes())?;
+    if !domain.suffix().is_known() {
+        return None;
+    }
+    std::str::from_utf8(domain.as_bytes()).ok()
+}
+
+/// Another site of the same owner, as when the login page has an address of its own.
+/// Weaker than [`fits`]: such a login is only offered by name, never filled unasked.
+fn near(saved: &str, page: &str) -> bool {
+    let tls = |s: &str| s.starts_with("https://");
+    !fits(saved, page) && (tls(page) || !tls(saved)) && owner(saved).is_some_and(|o| owner(page) == Some(o))
+}
+
 fn crypt(data: &[u8], seal: bool) -> Option<Vec<u8>> {
     let blob = |b: &[u8]| CRYPT_INTEGER_BLOB { cbData: b.len() as u32, pbData: b.as_ptr() as *mut u8 };
     let (input, salt) = (blob(data), blob(b"Aries vault v1"));
@@ -95,6 +118,17 @@ impl Vault {
     pub fn for_page(&self, url: &str) -> Vec<Entry> {
         let Some(page) = site_of(url) else { return vec![] };
         self.items.iter().filter(|e| fits(&e.site, &page)).cloned().collect()
+    }
+
+    /// Logins of the owner's other sites, grouped by site. Those the address mentions (a login page
+    /// is told where to return to) come first; the address decides the order and nothing else.
+    pub fn nearby(&self, url: &str) -> Vec<Entry> {
+        let Some(page) = site_of(url) else { return vec![] };
+        let own = self.for_page(url);
+        let mut found: Vec<Entry> = self.items.iter().filter(|e| near(&e.site, &page)).filter(|e| !own.iter().any(|o| o.user == e.user && o.pass == e.pass)).cloned().collect();
+        let url = url.to_ascii_lowercase();
+        found.sort_by_cached_key(|e| (!url.contains(host_of(&e.site)), e.site.clone()));
+        found
     }
 
     /// What storing this login would do, without doing it.
@@ -184,6 +218,29 @@ mod tests {
         assert!(!fits("http://10.0.0.5:8080", "http://10.0.0.5:9090"));
         assert_eq!(site_of("https://U:p@A.vn/x?y"), Some("https://a.vn".into()));
         assert_eq!(site_of("android://abc@com.app/"), None);
+    }
+
+    #[test]
+    fn login_page_with_its_own_address() {
+        assert!(near("https://e2e.a.com.vn", "https://auth.a.com.vn"));
+        assert!(!near("https://a.com.vn", "https://b.com.vn"));
+        assert!(!near("https://a.github.io", "https://b.github.io"));
+        assert!(!near("https://a.vn", "https://a.vn.evil.com"));
+        assert!(!near("https://e2e.a.vn", "http://auth.a.vn"));
+        assert!(!near("http://10.0.0.5", "http://10.1.0.5"));
+        assert!(!near("http://10.0.0.5:8080", "http://10.0.0.5:9090"));
+        assert!(!near("https://www.a.vn", "https://a.vn")); // that one fits
+
+        let mut v = Vault::default();
+        v.put("https://admin.a.vn", "root", "1");
+        v.put("https://e2e.a.vn", "me", "2");
+        v.put("https://other.vn", "x", "3");
+        let page = "https://auth.a.vn/Login?ReturnUrl=%2Fcb%3Fredirect_uri%3Dhttps%253A%252F%252Fe2e.a.vn%252Fcb";
+        let users = |l: Vec<Entry>| l.into_iter().map(|e| e.user).collect::<Vec<_>>();
+        assert!(v.for_page(page).is_empty(), "never filled on its own");
+        assert_eq!(users(v.nearby(page)), ["me", "root"]);
+        v.put("https://auth.a.vn", "me", "2");
+        assert_eq!(users(v.nearby(page)), ["root"]);
     }
 
     #[test]

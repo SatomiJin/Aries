@@ -496,11 +496,20 @@ fn marks() {
     show(Kind::Marks, 0, items, to_screen(corner), true, 0);
 }
 
-/// The accounts saved for this page, under `field` (client coordinates of the main window).
-pub fn logins(id: usize, found: &[vault::Entry], field: RECT) {
+/// The accounts saved for this page, then those in `near` under the name of each site,
+/// below `field` (client coordinates of the main window).
+pub fn logins(id: usize, found: &[vault::Entry], near: &[vault::Entry], field: RECT) {
     let (private, widest) = app(|a| (a.private, a.px(420)));
-    let mut v = vec![label("Tài khoản đã lưu".into())];
-    for e in found.iter().take(50) {
+    let mut v = vec![];
+    if !found.is_empty() {
+        v.push(label("Tài khoản đã lưu".into()));
+    }
+    let mut site = "";
+    for (i, e) in found.iter().chain(near).take(50).enumerate() {
+        if i >= found.len() && e.site != site {
+            site = &e.site;
+            v.push(label(format!("Đã lưu cho {}", site.trim_start_matches("https://"))));
+        }
         let name = if e.user.is_empty() { "(không có tên)" } else { &e.user };
         v.push(item("\u{E8D7}", name, "••••••", C_MARK + e.id as usize));
     }
