@@ -3664,9 +3664,13 @@ fn apply_font() {
     }
 }
 
+const RELAUNCHED: &str = "--relaunched";
+
 fn run() -> Res {
     let private = std::env::args().any(|a| a == "--private");
-    let url = std::env::args().skip(1).find(|a| a != "--private").map(|a| url_for(&a, cfg::GOOGLE)).unwrap_or_default();
+    // Aries reopening itself keeps its tabs, whatever the startup setting says.
+    let relaunched = std::env::args().any(|a| a == RELAUNCHED);
+    let url = std::env::args().skip(1).find(|a| a != "--private" && a != RELAUNCHED).map(|a| url_for(&a, cfg::GOOGLE)).unwrap_or_default();
     unsafe {
         // Only one window per user: a second launch passes its URL to the first.
         // Named after the data folder, so separate copies do not mix.
@@ -3841,7 +3845,7 @@ fn run() -> Res {
             a.shield.load(&filters);
         }
         let how = a.cfg.private.clone();
-        let session = if a.cfg.restore && !private { a.lines("session.txt") } else { vec![] };
+        let session = if (a.cfg.restore || relaunched) && !private { a.lines("session.txt") } else { vec![] };
         APP.set(Some(a));
         apply_font();
 
@@ -3898,7 +3902,7 @@ fn run() -> Res {
     }
     if app(|a| a.relaunch) {
         if let Ok(exe) = std::env::current_exe() {
-            let _ = std::process::Command::new(exe).args(private.then_some("--private")).spawn();
+            let _ = std::process::Command::new(exe).arg(if private { "--private" } else { RELAUNCHED }).spawn();
         }
     }
     if private {
